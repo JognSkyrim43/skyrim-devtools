@@ -360,6 +360,14 @@ class UseTests(unittest.TestCase):
                 handle.write("scene end (thread 0)\nhide (scene end)\n")
             ended = json.loads(await h.text("ostim_wait", action="end", run_id="run-2", timeout_s=0))
             self.assertTrue(ended["ok"], ended)
+            with path.open("a") as handle:
+                handle.write("scene start (thread 0): metadata [osv:script=next,osv:run=run-3]\n"
+                             "scene start (thread 0, Next) - script next\nshow (scene start)\n")
+            ended = json.loads(await h.text("ostim_wait", action="end", run_id="run-2", timeout_s=0))
+            self.assertTrue(ended["ok"], ended)
+            self.assertEqual(ended["state"]["runId"], "run-2")
+            next_run = json.loads(await h.text("ostim_wait", action="end", run_id="run-3", timeout_s=0))
+            self.assertFalse(next_run["ok"], next_run)
             await h.text("game_stop")
         with tempfile.TemporaryDirectory() as folder:
             run(scenario(Path(folder) / "OStimVN.log"))

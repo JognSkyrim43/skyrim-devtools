@@ -136,7 +136,7 @@ def register(mcp, manager):
                     not wait_for_overlay or hit.get("overlayShown"))
             elif hit and action == "end":
                 ok = bool(hit.get("threadEnded") and (
-                    not wait_for_overlay or (hit.get("overlayHidden") and not tracker.overlay)))
+                    not wait_for_overlay or (hit.get("overlayHidden") and (run_id is not None or not tracker.overlay))))
             elapsed = time.monotonic() - began
             if ok or time.monotonic() >= deadline:
                 return json.dumps({"ok": bool(ok), "reason": None if ok else "timeout",
