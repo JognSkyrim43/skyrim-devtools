@@ -37,28 +37,38 @@ server speaks plain stdio. When the client exits the server stops the game, so a
 
 ## Automatic playtesting with agents
 
-- Use `game_start(save=...)` for launch and load in one call. With a fixture specified, `loadedSave` includes
-  `loadMs` (engine load) and `postLoadMs` (wait for the world to take input). `load_save` and `reload` return
-  the same timing fields with their default `wait=true`. With `wait=false`, use the returned epoch to distinguish
-  the new save from a still-visible old world.
-- Batch console setup or observations with `console_batch`, up to 32 commands. An `@player`, `@selected` or
-  `@none` prefix overrides the default target for that line. Inspect the printed output for Skyrim command errors.
-  On an RPC failure, `failedIndex` and `results` show where execution stopped. A connection loss can leave the
-  outcome of the failed command unknown.
-- `dialogue_start(wait=true)` returns the NPC greeting and first available topics. Then use
-  `dialogue_select(index=..., wait=true, skip=true)` to capture the response and advance to the next topics
-  without waiting for the voice audio. Leave `skip` false when timing or audio is part of the test.
-- Use `quest_get`, `quest_targets` and `player_state` for assertions. Keep windowed screenshots for visual
-  results and diagnosing blockers. Use one game process for several cases when the fixture can reset them.
+Most of a playtest's wall time is the agent's turns between calls, and a relaunch costs a minute or more.
+So: one process for the whole batch, one call per step, structured state over screenshots.
+
+1. `game_start(save="Fixture", setup=[...])` once. Later calls reuse the running game: with `save` they load it
+   in the same process (a few seconds), so the same call resets a case. Relaunch only when a DLL, plugin or
+   other startup file changed.
+2. Between cases, `load_save(name, setup=[...])` or `reload(setup=[...])`: the load waits for input and then
+   runs the setup commands as `console_batch` does. `loadedSave` and the load replies include `loadMs`
+   (engine load) and `postLoadMs` (wait for input).
+3. Dialogue: `talk_to(npc="Faralda", topics=["join the College"])` finds the actor by name, moves the player
+   next to them when they are farther than 400 units, opens the conversation and picks each topic, skipping
+   the voice audio. It returns every line spoken and the topics left on screen; a missing topic stops with
+   `ok: false` and the topics offered. For finer control use `dialogue_start(wait=true)` and
+   `dialogue_select(index=..., wait=true, skip=true)`.
+4. Quests: `quest_check(quest="MQ101", set_stage=20, stage=20, objectives=[{"text": "Talk", "state": "shown"}])`
+   sets the stage, waits until the quest matches and returns ok with the failures left. Without
+   expectations it is a quest snapshot; `quest_active` is the journal (every quest with a shown objective).
+5. Batch console setup and queries with `console_batch` (up to 32 commands; `@player`, `@selected` or `@none`
+   overrides the target per line). Skyrim prints command errors as ordinary output, so read each result.
+   After an RPC failure `failedIndex` and `results` show where it stopped; a connection loss can leave the
+   failed command's outcome unknown.
+6. Take a screenshot only when the assertion is visual or a step failed and the state does not explain why.
 
 ## Tools
 
 | Group | Tools |
 | --- | --- |
-| Lifecycle | `game_start {headless=true, save?}`, `game_stop`, `game_status`, `game_save {name, keep=true}` (the host wipes its Saves folder on every launch; `game_save` also copies the file to the fixtures folder so `game_start {save: name}` finds it later) |
+| Lifecycle | `game_start {headless=true, save?, setup?}`, `game_stop`, `game_status`, `game_save {name, keep=true}` (the host wipes its Saves folder on every launch; `game_save` also copies the file to the fixtures folder so `game_start {save: name}` finds it later) |
 | Observe | `snapshot`, `list_menus {open_only}`, `events_list`, `events_subscribe`, `events_drain {types?, limit}`, `wait_for` |
 | Act | `open_menu`, `close_menu`, `console {command, target}`, `console_batch {commands, target}`, `press_key`, `press_control`, `mouse`, `release_all_input`, `look {yaw_deg, pitch_deg}` |
-| Saves and world | `list_saves`, `load_save`, `reload`, `center_on_cell` |
+| Saves and world | `list_saves`, `load_save {name, wait, setup?}`, `reload {wait, setup?}`, `center_on_cell` |
+| Flows | `talk_to {npc, topics?, approach=true, skip=true, close=false}`, `quest_check {quest, set_stage?, stage?, min_stage?, status?, objectives?, timeout_s=5}` |
 | State (newer plugin builds) | `player_state`, `player_inventory`, `world_nearby`, `world_crosshair`, `quest_get`, `quest_find`, `quest_active`, `quest_targets {quest}`, `activate`, `message_box`, `message_box_select`, `dialogue_state`, `dialogue_select`, `dialogue_wait`, `dialogue_advance`, `dialogue_close`, `ui_list_items`, `ui_select_item`, `ui_dump`, `ui_get`, `ui_set`, `ui_invoke`, `ui_list`, `dialogue_start`, `screenshot` (image), `perf_frame_stats`, `perf_hitches`, `perf_check`, `profile_start`, `profile_stop`, `profile_status`, `profile_watch`, `profile_hitches`, `papyrus_log` |
 | Perceive | `world_inspect {ref_id, nodes, graph, scripts}`, `world_models {contains, radius, limit}`, `screen_capture {ref_id or x,y,z or region, zoom, pad, include_ui}` (image), `game_setting {name, value?}` |
 | Move and camera | `walk {direction, duration_ms or distance, run?, sprint?}`, `turn_to {heading_deg or x,y or ref_id}`, `jump`, `sneak {on}`, `camera_state`, `camera_set {mode, yaw_deg, pitch_deg, zoom, fov}`, `camera_look_at {ref_id or x,y,z}` |

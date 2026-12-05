@@ -12,7 +12,7 @@ import time
 
 from mcp.server.fastmcp import FastMCP, Image
 
-from . import capture, combat, modtest, perception, profile_tools, saves
+from . import capture, combat, flows, modtest, perception, profile_tools, saves
 from .alerts import AlertBoard
 from .manager import STUCK_CODE, GameError, GameManager, input_ready
 from .timeline import Recorder
@@ -22,7 +22,10 @@ Playtest Skyrim SE (offline test profile) through an injected plugin. Call game_
 default, about 30-90 s), then observe with snapshot, act with console / press_key / open_menu / look, and
 verify with state tools. Time rules: the game ignores all input while the load fade is showing and a menu
 ignores input for about 0.3 s after it opens; use wait_for instead of fixed sleeps. Call game_stop when done.
-Anything the plugin can do that has no curated tool is reachable via rpc_methods + rpc_call."""
+Anything the plugin can do that has no curated tool is reachable via rpc_methods + rpc_call.
+Fast path: keep one game for every case (game_start / load_save / reload with `save` and `setup` reset a case
+in seconds; relaunch only after a DLL or plugin change), talk_to for conversations, quest_check for quest
+assertions, console_batch for setup, and a screenshot only when the assertion is visual."""
 
 # Curated wrappers for native methods that older plugin builds lack.
 UNAVAILABLE = "method {} is not available in this plugin build (see rpc_methods); update the plugin or use another tool"
@@ -246,15 +249,21 @@ def build_server(manager, recorder=None, board=None):
     # ---- lifecycle ----------------------------------------------------------------------------
 
     @mcp.tool()
-    async def game_start(headless: bool = True, save: str | None = None) -> str:
+    async def game_start(headless: bool = True, save: str | None = None, setup: list[str] | None = None) -> str:
         """Launch Skyrim on the test PC and connect (30-90 s). headless=true renders no window.
         Optionally load `save` (a name from list_saves, no extension) and wait until the world is playable.
-        Idempotent: if a game is already running its status is returned. A crashed game is reported
-        by game_status/any tool; call game_start again to relaunch. With a window (headless=false), call
-        perf_check next: a slideshow game wastes the whole session."""
-        board.forget_native()
+        Reuses a running game: its status is returned and, with `save`, that save is loaded in the same
+        process (a few seconds instead of a relaunch). `setup` runs console commands after the load, as
+        console_batch does. A crashed game is reported by game_status/any tool; call game_start again to
+        relaunch. With a window (headless=false), call perf_check next: a slideshow game wastes the session."""
+        launching = not manager.alive
+        if launching:
+            board.forget_native()
         status = await manager.start(headless=headless, save=save)
-        await sync_alerts()
+        if launching:
+            await sync_alerts()
+        if setup:
+            status["setup"] = await run_console_batch(setup, "none")
         return dumps(status)
 
     @mcp.tool()
@@ -279,6 +288,32 @@ def build_server(manager, recorder=None, board=None):
         return dumps(status)
 
     console_lock = asyncio.Lock()
+
+    async def run_console_batch(commands, target):
+        """Run ordered console commands; stops at the first RPC failure and reports its index."""
+        targets = {"player", "selected", "none"}
+        if target not in targets or not 1 <= len(commands) <= 32:
+            raise GameError("give 1-32 commands and a target of player, selected or none")
+        steps = []
+        for command in commands:
+            if not command.strip() or len(command.splitlines()) != 1 or "\r" in command or "\n" in command:
+                raise GameError("each console command must be a nonempty single line")
+            match = re.fullmatch(r"@(player|selected|none)[ \t]+(.+)", command)
+            step_target, step_command = match.groups() if match else (target, command)
+            if not step_command.strip() or step_command.startswith("@"):
+                raise GameError("invalid console command or target prefix")
+            steps.append((step_target, step_command))
+
+        results = []
+        async with console_lock:
+            for index, (step_target, command) in enumerate(steps):
+                try:
+                    result = await manager.call("Console.execute", command=command, target=step_target,
+                                                retry_on_disconnect=False)
+                except GameError as error:
+                    return {"ok": False, "results": results, "failedIndex": index, "error": str(error)}
+                results.append({"command": command, "target": step_target, "lines": result["lines"]})
+        return {"ok": True, "results": results}
 
     # ---- observation --------------------------------------------------------------------------
 
@@ -317,33 +352,11 @@ def build_server(manager, recorder=None, board=None):
 
     @mcp.tool()
     async def console_batch(commands: list[str], target: str = "none") -> str:
-        """Run 1?32 ordered console commands and return each one's output. A command can start with
+        """Run 1-32 ordered console commands and return each one's output. A command can start with
         @player, @selected or @none to override target. Use for setup and queries that need no wait
         between commands. Stops at the first RPC failure and reports the failed index and prior results.
         Skyrim can print command errors as ordinary output, so check each result when asserting a change."""
-        targets = {"player", "selected", "none"}
-        if target not in targets or not 1 <= len(commands) <= 32:
-            raise GameError("give 1?32 commands and a target of player, selected or none")
-        steps = []
-        for command in commands:
-            if not command.strip() or len(command.splitlines()) != 1 or "\r" in command or "\n" in command:
-                raise GameError("each console command must be a nonempty single line")
-            match = re.fullmatch(r"@(player|selected|none)[ \t]+(.+)", command)
-            step_target, step_command = match.groups() if match else (target, command)
-            if not step_command.strip() or step_command.startswith("@"):
-                raise GameError("invalid console command or target prefix")
-            steps.append((step_target, step_command))
-
-        results = []
-        async with console_lock:
-            for index, (step_target, command) in enumerate(steps):
-                try:
-                    result = await manager.call("Console.execute", command=command, target=step_target,
-                                                retry_on_disconnect=False)
-                except GameError as error:
-                    return dumps({"ok": False, "results": results, "failedIndex": index, "error": str(error)})
-                results.append({"command": command, "target": step_target, "lines": result["lines"]})
-        return dumps({"ok": True, "results": results})
+        return dumps(await run_console_batch(commands, target))
 
     # ---- input --------------------------------------------------------------------------------
 
@@ -391,16 +404,25 @@ def build_server(manager, recorder=None, board=None):
         """Save names available to load_save (isolated test profile), with sizes in bytes."""
         return dumps(await manager.call("Session.listSaves"))
 
-    @mcp.tool()
-    async def load_save(name: str, wait: bool = True) -> str:
-        """Load a save by name (works from the main menu or in game). Increments loadEpoch. With wait=true
-        returns after the fade clears and input is ready. wait=false starts the load and returns immediately."""
-        return dumps(await manager.load_save("Session.loadSave", name=name, wait=wait))
+    async def loaded_with_setup(method, wait, setup, **params):
+        result = await manager.load_save(method, wait=wait or bool(setup), **params)
+        if setup:
+            result["setup"] = await run_console_batch(setup, "none")
+        return dumps(result)
 
     @mcp.tool()
-    async def reload(wait: bool = True) -> str:
-        """Reload the last loaded save (fast reset between test attempts). Same timing rules as load_save."""
-        return dumps(await manager.load_save("Session.reload", wait=wait))
+    async def load_save(name: str, wait: bool = True, setup: list[str] | None = None) -> str:
+        """Load a save by name (works from the main menu or in game). Increments loadEpoch. With wait=true
+        returns after the fade clears and input is ready. wait=false starts the load and returns immediately.
+        `setup` runs console commands once input is ready (as console_batch; implies wait), so resetting a
+        fixture and preparing the case is one call. Prefer this over relaunching the game between cases."""
+        return await loaded_with_setup("Session.loadSave", wait, setup, name=name)
+
+    @mcp.tool()
+    async def reload(wait: bool = True, setup: list[str] | None = None) -> str:
+        """Reload the last loaded save (fast reset between test attempts). Same timing rules and `setup` as
+        load_save."""
+        return await loaded_with_setup("Session.reload", wait, setup)
 
     @mcp.tool()
     async def center_on_cell(cell: str) -> str:
@@ -781,6 +803,7 @@ def build_server(manager, recorder=None, board=None):
     saves.register(mcp, manager, native)
     profile_tools.register(mcp, native, manager)
     modtest.register(mcp, native, manager, recorder)
+    flows.register(mcp, native, manager)
 
     # ---- movement, camera, navigation, recording ----------------------------------------------
 

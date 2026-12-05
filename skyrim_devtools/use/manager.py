@@ -186,7 +186,17 @@ class GameManager:
     async def start(self, headless=True, save=None):
         """Launch the game. The engine occasionally dies within a second of launch (a null call on its audio
         thread, before any plugin code runs); such a start is repeated up to START_RETRIES times and reported
-        under `startRetries`."""
+        under `startRetries`. A running game is reused; with `save`, that save is loaded in the same process."""
+        async with self.lock:
+            reused = self.alive
+            if reused:
+                result = await self._status_locked(note="game already running; reusing the session")
+        if reused:
+            if save:
+                # outside the lock: a link recovery during the load takes it
+                result["loadedSave"] = await self.load_save("Session.loadSave", name=save)
+                result["note"] = "game already running; reused the session and loaded the save"
+            return result
         async with self.lock:
             if self.alive:
                 return await self._status_locked(note="game already running; reusing the session")

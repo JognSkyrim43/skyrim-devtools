@@ -263,6 +263,127 @@ class UseTests(unittest.TestCase):
             await h.text("game_stop")
         run(scenario())
 
+    def test_start_reuses_a_running_game_and_loads_the_save(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start")
+            again = json.loads(await h.text("game_start", save="Fixture", setup=["set Debug to 1"]))
+            self.assertEqual(len(h.sockets), 1)
+            self.assertEqual([action for action, _ in h.host.commands].count("start"), 1)
+            self.assertIn("loaded the save", again["note"])
+            self.assertTrue(again["loadedSave"]["playable"])
+            self.assertTrue(again["setup"]["ok"])
+            calls = [m for m, _ in h.sockets[0].calls]
+            self.assertLess(calls.index("Session.loadSave"), calls.index("Console.execute"))
+            await h.text("game_stop")
+        run(scenario())
+
+    def test_load_save_runs_setup_after_input_is_ready(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start")
+            loaded = json.loads(await h.text("load_save", name="Fixture", wait=False, setup=["@player getav health"]))
+            self.assertTrue(loaded["playable"])
+            self.assertEqual(loaded["setup"]["results"][0]["target"], "player")
+            await h.text("game_stop")
+        run(scenario())
+
+    def flows_harness(self, h):
+        h.manager.methods.update({name: {} for name in (
+            "World.nearby", "Player.teleport", "Dialogue.close", "Quest.get")})
+        socket = h.sockets[0]
+        socket.results["World.nearby"] = {"refs": [
+            {"refID": "FF000AAA", "name": "Faralda's Guard", "distance": 300},
+            {"refID": "0001C19F", "name": "Faralda", "distance": 900},
+            {"refID": "0001C1A0", "name": "Ghost", "distance": 50, "dead": True}]}
+        socket.results["Dialogue.state"] = {"open": False, "cursor": 3}
+        socket.results["Dialogue.start"] = {"opened": True}
+        socket.results["Dialogue.select"] = {"text": "Can I join the College?", "cursor": 7}
+        socket.results["Dialogue.waitIdle"] = {"status": "topics", "lines": [{"seq": 4, "speaker": "Faralda", "text": "Hm?"}],
+                                              "topics": [{"index": 0, "text": "Can I join the College?"}]}
+        return socket
+
+    def test_talk_to_finds_approaches_and_picks_topics(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start", save="Fixture")
+            socket = self.flows_harness(h)
+            result = json.loads(await h.text("talk_to", npc="faralda", topics=["join the college"], close=True))
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["npc"]["refID"], "0001C19F")
+            self.assertTrue(result["approached"])
+            self.assertEqual([s["topic"] for s in result["steps"]], [None, "Can I join the College?"])
+            self.assertEqual(result["steps"][0]["lines"], [{"speaker": "Faralda", "text": "Hm?"}])
+            self.assertEqual(result["topics"], ["Can I join the College?"])
+            self.assertIn(("Player.teleport", {"refID": "0001C19F"}), socket.calls)
+            self.assertIn(("Dialogue.waitIdle", {"skip": True, "since": 3}), socket.calls)
+            self.assertIn(("Dialogue.waitIdle", {"skip": True, "since": 7}), socket.calls)
+            self.assertEqual(socket.calls[-1][0], "Dialogue.close")
+            await h.text("game_stop")
+        run(scenario())
+
+    def test_talk_to_reports_missing_npc_and_topic(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start", save="Fixture")
+            socket = self.flows_harness(h)
+            missing = json.loads(await h.text("talk_to", npc="Ghost"))
+            self.assertFalse(missing["ok"])
+            self.assertIn("Faralda", missing["nearbyActors"])
+            socket.errors["Dialogue.select"] = {"code": -32010, "message": "No topic matches"}
+            result = json.loads(await h.text("talk_to", npc="0001C19F", topics=["Bye"], approach=False))
+            self.assertFalse(result["ok"])
+            self.assertIn("'Bye' not picked", result["error"])
+            self.assertEqual(result["topics"], ["Can I join the College?"])
+            self.assertNotIn("Player.teleport", [m for m, _ in socket.calls])
+            await h.text("game_stop")
+        run(scenario())
+
+    def test_quest_check_sets_the_stage_and_waits_for_objectives(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start", save="Fixture")
+            self.flows_harness(h)
+            stage = {"value": 0}
+            call = h.manager.call
+
+            async def fake(method, **params):
+                if method == "Console.execute" and params["command"].startswith("setstage"):
+                    stage["value"] = 20
+                    return {"command": params["command"], "lines": []}
+                if method == "Quest.get":
+                    reads = stage.setdefault("reads", 0) + 1
+                    stage["reads"] = reads
+                    done = stage["value"] == 20 and reads >= 2
+                    return {"editorID": "MGQ01", "stage": 20 if done else 10, "status": "running", "objectives": [
+                        {"index": 10, "text": "Talk to Faralda", "state": "completed" if done else "displayed"},
+                        {"index": 20, "text": "Enter the College", "state": "displayed" if done else "dormant"}]}
+                return await call(method, **params)
+            h.manager.call = fake
+            result = json.loads(await h.text("quest_check", quest="MGQ01", set_stage=20, stage=20, objectives=[
+                {"text": "enter the college", "state": "shown"}, {"index": 10, "state": "completed"}]))
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["quest"]["stage"], 20)
+            self.assertEqual(len(result["objectives"]), 2)
+            failed = json.loads(await h.text("quest_check", quest="MGQ01", status="completed", timeout_s=0))
+            self.assertFalse(failed["ok"])
+            self.assertEqual(failed["failures"], [{"status": "running", "expected": "completed"}])
+            h.manager.call = call
+            await h.text("game_stop")
+        run(scenario())
+
+    def test_objective_failures(self):
+        from skyrim_devtools.use.flows import objective_failures, pick_actor
+
+        objectives = [{"index": 0, "text": "Find the book", "state": "failedDisplayed"}]
+        self.assertEqual(objective_failures(objectives, [{"text": "BOOK", "state": "shown"}]), [])
+        self.assertEqual(objective_failures(objectives, [{"index": 1}])[0]["found"], "no such objective")
+        with self.assertRaises(GameError):
+            objective_failures(objectives, [{"state": "displayed"}])
+        refs = [{"refID": "1", "name": "Lydia's Dog"}, {"refID": "2", "name": "Lydia"}]
+        self.assertEqual(pick_actor(refs, "lydia")["refID"], "2")
+        self.assertEqual(pick_actor(refs, "0x0000ABCD"), {"refID": "0000ABCD"})
+
     def test_start_is_idempotent(self):
         async def scenario():
             h = Harness()
