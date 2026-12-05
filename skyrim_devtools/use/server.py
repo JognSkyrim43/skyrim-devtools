@@ -627,8 +627,7 @@ def build_server(manager, recorder=None, board=None):
             raise GameError(UNAVAILABLE.format("Dialogue.waitIdle"))
         result = await native("Dialogue.select", index=index, text=text)
         if wait and result.get("called"):
-            result["dialogue"] = await native("Dialogue.waitIdle", timeoutMs=timeout_ms, skip=skip,
-                                              since=result.get("cursor"))
+            result["dialogue"] = await flows.reply_after_select(native, result, skip, timeout_ms)
         return dumps(result)
 
     @mcp.tool()

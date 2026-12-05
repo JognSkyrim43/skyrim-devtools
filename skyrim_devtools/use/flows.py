@@ -73,6 +73,21 @@ def quest_failures(quest, stage=None, min_stage=None, status=None, objectives=No
     return failures + objective_failures(quest.get("objectives") or [], objectives)
 
 
+async def reply_after_select(native, picked, skip, timeout_ms=None, start_timeout=6.0):
+    """Dialogue.waitIdle for the reply to a topic just picked. Right after the click the menu can still look
+    settled (selectable for 300 ms before it), so waitIdle alone may answer at once with no lines. Wait until
+    the reply shows (a new line, a phase other than topics, or the menu closed), at most start_timeout."""
+    cursor = picked.get("cursor")
+    deadline = time.monotonic() + start_timeout
+    while time.monotonic() < deadline:
+        state = await native("Dialogue.state")
+        if (not state.get("open") or state.get("phase") != "topics" or
+                (cursor is not None and (state.get("cursor") or 0) > cursor)):
+            break
+        await asyncio.sleep(0.05)
+    return await native("Dialogue.waitIdle", timeoutMs=timeout_ms, skip=skip, since=cursor)
+
+
 def register(mcp, native, manager):
     async def snapshot_ready(timeout):
         deadline = time.monotonic() + timeout
@@ -134,10 +149,12 @@ def register(mcp, native, manager):
             except GameError as error:
                 result.update(ok=False, error=f"topic {topic!r} not picked: {error}")
                 break
-            state = await native("Dialogue.waitIdle", timeoutMs=timeout_ms, skip=skip, since=picked.get("cursor"))
+            state = await reply_after_select(native, picked, skip, timeout_ms)
             result["steps"].append({"topic": picked.get("text"), "status": state.get("status"),
                                     "lines": spoken(state.get("lines"))})
         result["status"] = state.get("status") or state.get("phase")
+        if state.get("submenu"):
+            result["submenu"] = state["submenu"]
         result["topics"] = topic_texts(state)
         if close:
             await native("Dialogue.close")

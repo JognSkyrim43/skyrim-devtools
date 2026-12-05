@@ -372,6 +372,31 @@ class UseTests(unittest.TestCase):
             await h.text("game_stop")
         run(scenario())
 
+    def test_select_waits_for_the_reply_to_start(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start", save="Fixture")
+            socket = h.sockets[0]
+            socket.results["Dialogue.select"] = {"called": True, "text": "Rumors?", "cursor": 7}
+            socket.results["Dialogue.waitIdle"] = {"status": "topics", "lines": [{"seq": 8, "text": "Dragons."}]}
+            states = [{"open": True, "phase": "topics", "cursor": 7}] * 2 + [{"open": True, "phase": "speaking", "cursor": 8}]
+            order = []
+            call = h.manager.call
+
+            async def fake(method, **params):
+                order.append(method)
+                if method == "Dialogue.state":
+                    return states.pop(0) if states else {"open": True, "phase": "speaking", "cursor": 8}
+                return await call(method, **params)
+            h.manager.call = fake
+            result = json.loads(await h.text("dialogue_select", text="rumors", wait=True, skip=True))
+            self.assertEqual(result["dialogue"]["lines"], [{"seq": 8, "text": "Dragons."}])
+            self.assertEqual(order, ["Dialogue.select", "Dialogue.state", "Dialogue.state", "Dialogue.state",
+                                     "Dialogue.waitIdle"])
+            h.manager.call = call
+            await h.text("game_stop")
+        run(scenario())
+
     def test_objective_failures(self):
         from skyrim_devtools.use.flows import objective_failures, pick_actor
 
