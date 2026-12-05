@@ -15,7 +15,7 @@ METHODS = ["Console.execute", "Events.list", "Events.snapshot", "Events.subscrib
            "Input.key", "Session.close", "Session.getInfo", "Session.listSaves", "Session.loadSave",
            "Session.ping", "UI.closeMenu", "UI.listMenus", "UI.openMenu", "Screen.capture", "Player.state",
            "World.inspect", "Screen.project", "Camera.lookAt", "Camera.state", "Camera.set", "Setting.set",
-           "Setting.get"]
+           "Setting.get", "Dialogue.select", "Dialogue.waitIdle", "Dialogue.start", "Dialogue.state"]
 
 
 class FakeSocket:
@@ -208,6 +208,59 @@ class UseTests(unittest.TestCase):
             self.assertIn("logon session is not active (state Disc)", str(caught.exception))
             self.assertNotIn(("start", "headless"), h.host.commands)
             self.assertEqual(h.sockets, [])
+        run(scenario())
+
+    def test_load_waits_for_the_new_epoch_and_fade(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start", save="Fixture")
+            reads = []
+            async def snapshot(method, **params):
+                if method == "Events.snapshot":
+                    reads.append(method)
+                    if len(reads) == 1:
+                        return {"playable": True, "loadEpoch": 1, "menus": []}
+                    if len(reads) == 2:
+                        return {"playable": True, "loadEpoch": 2, "uiBusy": True, "menus": []}
+                    if len(reads) == 3:
+                        return {"playable": True, "loadEpoch": 2, "menus": [{"name": "Fader Menu", "ready": False}]}
+                return await call(method, **params)
+            call = h.manager.call
+            h.manager.call = snapshot
+            loaded = json.loads(await h.text("load_save", name="Fixture"))
+            self.assertTrue(loaded["playable"])
+            self.assertEqual(loaded["loadEpoch"], 2)
+            self.assertEqual(len(reads), 4)
+            await h.text("game_stop")
+        run(scenario())
+
+    def test_console_batch_preserves_order_and_target(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start", save="Fixture")
+            payload = json.loads(await h.text("console_batch", commands=["getstage Quest", "@player getav health"]))
+            self.assertTrue(payload["ok"])
+            first, second = payload["results"]
+            self.assertEqual((first["target"], second["target"]), ("none", "player"))
+            calls = [params for method, params in h.sockets[0].calls if method == "Console.execute"]
+            self.assertEqual([p["command"] for p in calls], ["getstage Quest", "getav health"])
+            with self.assertRaisesRegex(Exception, "single line"):
+                await h.text("console_batch", commands=["getstage Quest", "foo\nbar"])
+            self.assertEqual(sum(method == "Console.execute" for method, _ in h.sockets[0].calls), 2)
+            await h.text("game_stop")
+        run(scenario())
+
+    def test_dialogue_select_wait_uses_the_pre_reply_cursor(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start", save="Fixture")
+            socket = h.sockets[0]
+            socket.results["Dialogue.select"] = {"called": True, "cursor": 9}
+            socket.results["Dialogue.waitIdle"] = {"status": "topics", "lines": [{"text": "Reply"}]}
+            result = json.loads(await h.text("dialogue_select", index=0, wait=True, skip=True, timeout_ms=500))
+            self.assertEqual(result["dialogue"]["lines"], [{"text": "Reply"}])
+            self.assertIn(("Dialogue.waitIdle", {"skip": True, "since": 9, "timeoutMs": 500}), socket.calls)
+            await h.text("game_stop")
         run(scenario())
 
     def test_start_is_idempotent(self):

@@ -28,11 +28,28 @@ server speaks plain stdio. When the client exits the server stops the game, so a
   is alive. If so it reconnects (and resubscribes); if not it reports phase `crashed` with the host's phase,
   reason and exit code, and every tool then says so until `game_start` relaunches.
 * The game ignores all input while the load fade is on screen, and a menu ignores input for about 0.3 s after it
-  opens. `wait_for(playable=true)` accounts for the fade; after `open_menu` wait for the menu, then give it a beat.
+  opens. A synchronous save load waits for the fade. For an asynchronous load, use `wait_for(playable=true)`
+  after the new load is underway.
 * Do not close the socket without stopping through the host: the game exits on its own, and the host records
   that as `unrequested-exit`. `game_stop(grace_seconds=12)` closes open gameplay menus (quitting with the inventory open crashes the engine on one of its worker threads), asks the game to quit, kills it after the grace period, and reports `cleanExit` and `path` (`graceful`, `killed-after-Ns`, `closing-crashed`). A crash comes with `crash.log`: the crash logger's exception and top frames by module and Address Library id.
 * `game_start` and `skyrim-devtools-smoke` refuse at once when the test account's Windows logon session is not active (for example disconnected because another account holds the console): a game started there has no display and hangs before the main menu, headless or windowed. Log that account on at the PC, then start again. A host script without the `logon` action is not checked.
 * The engine sometimes dies about a second after launch (null call on its audio thread, before any plugin code runs; about 1 start in 15). `game_start` repeats such a start up to twice and lists the crashes under `startRetries`.
+
+## Automatic playtesting with agents
+
+- Use `game_start(save=...)` for launch and load in one call. With a fixture specified, `loadedSave` includes
+  `loadMs` (engine load) and `postLoadMs` (wait for the world to take input). `load_save` and `reload` return
+  the same timing fields with their default `wait=true`. With `wait=false`, use the returned epoch to distinguish
+  the new save from a still-visible old world.
+- Batch console setup or observations with `console_batch`, up to 32 commands. An `@player`, `@selected` or
+  `@none` prefix overrides the default target for that line. Inspect the printed output for Skyrim command errors.
+  On an RPC failure, `failedIndex` and `results` show where execution stopped. A connection loss can leave the
+  outcome of the failed command unknown.
+- `dialogue_start(wait=true)` returns the NPC greeting and first available topics. Then use
+  `dialogue_select(index=..., wait=true, skip=true)` to capture the response and advance to the next topics
+  without waiting for the voice audio. Leave `skip` false when timing or audio is part of the test.
+- Use `quest_get`, `quest_targets` and `player_state` for assertions. Keep windowed screenshots for visual
+  results and diagnosing blockers. Use one game process for several cases when the fixture can reset them.
 
 ## Tools
 
@@ -40,7 +57,7 @@ server speaks plain stdio. When the client exits the server stops the game, so a
 | --- | --- |
 | Lifecycle | `game_start {headless=true, save?}`, `game_stop`, `game_status`, `game_save {name, keep=true}` (the host wipes its Saves folder on every launch; `game_save` also copies the file to the fixtures folder so `game_start {save: name}` finds it later) |
 | Observe | `snapshot`, `list_menus {open_only}`, `events_list`, `events_subscribe`, `events_drain {types?, limit}`, `wait_for` |
-| Act | `open_menu`, `close_menu`, `console {command, target}`, `press_key`, `press_control`, `mouse`, `release_all_input`, `look {yaw_deg, pitch_deg}` |
+| Act | `open_menu`, `close_menu`, `console {command, target}`, `console_batch {commands, target}`, `press_key`, `press_control`, `mouse`, `release_all_input`, `look {yaw_deg, pitch_deg}` |
 | Saves and world | `list_saves`, `load_save`, `reload`, `center_on_cell` |
 | State (newer plugin builds) | `player_state`, `player_inventory`, `world_nearby`, `world_crosshair`, `quest_get`, `quest_find`, `quest_active`, `quest_targets {quest}`, `activate`, `message_box`, `message_box_select`, `dialogue_state`, `dialogue_select`, `dialogue_wait`, `dialogue_advance`, `dialogue_close`, `ui_list_items`, `ui_select_item`, `ui_dump`, `ui_get`, `ui_set`, `ui_invoke`, `ui_list`, `dialogue_start`, `screenshot` (image), `perf_frame_stats`, `perf_hitches`, `perf_check`, `profile_start`, `profile_stop`, `profile_status`, `profile_watch`, `profile_hitches`, `papyrus_log` |
 | Perceive | `world_inspect {ref_id, nodes, graph, scripts}`, `world_models {contains, radius, limit}`, `screen_capture {ref_id or x,y,z or region, zoom, pad, include_ui}` (image), `game_setting {name, value?}` |

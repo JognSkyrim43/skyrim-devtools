@@ -7,13 +7,14 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import re
 import time
 
 from mcp.server.fastmcp import FastMCP, Image
 
 from . import capture, combat, modtest, perception, profile_tools, saves
 from .alerts import AlertBoard
-from .manager import STUCK_CODE, GameError, GameManager
+from .manager import STUCK_CODE, GameError, GameManager, input_ready
 from .timeline import Recorder
 
 INSTRUCTIONS = """\
@@ -62,10 +63,11 @@ def dumps(value):
 def summarize(state):
     menus = state.get("menus", [])
     return {
-        "playable": state.get("playable"),
+        "playable": input_ready(state),
         "openMenus": [m["name"] for m in menus if m.get("ready", True)],
         "menusStillOpening": [m["name"] for m in menus if not m.get("ready", True)],
         "foreground": state.get("foreground"),
+        "uiBusy": state.get("uiBusy", False),
         "loadEpoch": state.get("loadEpoch"),
         "loadCompleted": state.get("loadCompleted"),
         "loadSucceeded": state.get("loadSucceeded"),
@@ -276,6 +278,8 @@ def build_server(manager, recorder=None, board=None):
         status["daemon"] = daemon_state()
         return dumps(status)
 
+    console_lock = asyncio.Lock()
+
     # ---- observation --------------------------------------------------------------------------
 
     @mcp.tool()
@@ -307,8 +311,39 @@ def build_server(manager, recorder=None, board=None):
         """Run a Skyrim console command and return the lines it printed. target: `selected` (the reference
         picked in the console, default), `player` (use for GetAV/AddItem/player.* style commands) or `none`.
         Needs a loaded world."""
-        result = await manager.call("Console.execute", command=command, target=target)
+        async with console_lock:
+            result = await manager.call("Console.execute", command=command, target=target)
         return "\n".join(result["lines"]) or "(no output)"
+
+    @mcp.tool()
+    async def console_batch(commands: list[str], target: str = "none") -> str:
+        """Run 1?32 ordered console commands and return each one's output. A command can start with
+        @player, @selected or @none to override target. Use for setup and queries that need no wait
+        between commands. Stops at the first RPC failure and reports the failed index and prior results.
+        Skyrim can print command errors as ordinary output, so check each result when asserting a change."""
+        targets = {"player", "selected", "none"}
+        if target not in targets or not 1 <= len(commands) <= 32:
+            raise GameError("give 1?32 commands and a target of player, selected or none")
+        steps = []
+        for command in commands:
+            if not command.strip() or len(command.splitlines()) != 1 or "\r" in command or "\n" in command:
+                raise GameError("each console command must be a nonempty single line")
+            match = re.fullmatch(r"@(player|selected|none)[ \t]+(.+)", command)
+            step_target, step_command = match.groups() if match else (target, command)
+            if not step_command.strip() or step_command.startswith("@"):
+                raise GameError("invalid console command or target prefix")
+            steps.append((step_target, step_command))
+
+        results = []
+        async with console_lock:
+            for index, (step_target, command) in enumerate(steps):
+                try:
+                    result = await manager.call("Console.execute", command=command, target=step_target,
+                                                retry_on_disconnect=False)
+                except GameError as error:
+                    return dumps({"ok": False, "results": results, "failedIndex": index, "error": str(error)})
+                results.append({"command": command, "target": step_target, "lines": result["lines"]})
+        return dumps({"ok": True, "results": results})
 
     # ---- input --------------------------------------------------------------------------------
 
@@ -359,13 +394,13 @@ def build_server(manager, recorder=None, board=None):
     @mcp.tool()
     async def load_save(name: str, wait: bool = True) -> str:
         """Load a save by name (works from the main menu or in game). Increments loadEpoch. With wait=true
-        returns when the load finishes, then call wait_for(playable=true): the fade-in still ignores input."""
-        return dumps(await manager.call("Session.loadSave", timeout=120, name=name, wait=wait))
+        returns after the fade clears and input is ready. wait=false starts the load and returns immediately."""
+        return dumps(await manager.load_save("Session.loadSave", name=name, wait=wait))
 
     @mcp.tool()
     async def reload(wait: bool = True) -> str:
         """Reload the last loaded save (fast reset between test attempts). Same timing rules as load_save."""
-        return dumps(await manager.call("Session.reload", timeout=120, wait=wait))
+        return dumps(await manager.load_save("Session.reload", wait=wait))
 
     @mcp.tool()
     async def center_on_cell(cell: str) -> str:
@@ -408,14 +443,14 @@ def build_server(manager, recorder=None, board=None):
             if any(x is not None for x in (menu_open, menu_closed, playable)):
                 state = summarize(await manager.call("Events.snapshot"))
                 last["snapshot"] = state
+                if state["uiBusy"]:
+                    ok = False
                 if menu_open is not None and menu_open not in state["openMenus"]:
                     ok = False
                 if menu_closed is not None and (menu_closed in state["openMenus"] or menu_closed in state["menusStillOpening"]):
                     ok = False
                 if playable is not None:
-                    # playable turns true while the load fade is still on screen and input is still ignored
-                    settled = bool(state["playable"]) and "Fader Menu" not in state["openMenus"]
-                    if settled != playable:
+                    if state["playable"] != playable:
                         ok = False
             if event_type is not None:
                 events, _ = manager.events_since(start_total if fresh_events_only else manager.drain_cursor)
@@ -560,11 +595,19 @@ def build_server(manager, recorder=None, board=None):
         return dumps(await native("Dialogue.state"))
 
     @mcp.tool()
-    async def dialogue_select(index: int | None = None, text: str | None = None) -> str:
+    async def dialogue_select(index: int | None = None, text: str | None = None, wait: bool = False,
+                              skip: bool = False, timeout_ms: int | None = None) -> str:
         """Choose a dialogue topic by 0-based index from dialogue_state, or by its text (Dialogue.select).
         Refused while a line is still being spoken; call dialogue_wait first. Then call dialogue_wait to
-        collect the NPC's reply and the next topics."""
-        return dumps(await native("Dialogue.select", index=index, text=text))
+        collect the NPC's reply and the next topics, or pass wait=true to combine those steps. With
+        wait=true, skip=true captures the lines but skips the rest of their audio."""
+        if wait and manager.methods and not manager.has_method("Dialogue.waitIdle"):
+            raise GameError(UNAVAILABLE.format("Dialogue.waitIdle"))
+        result = await native("Dialogue.select", index=index, text=text)
+        if wait and result.get("called"):
+            result["dialogue"] = await native("Dialogue.waitIdle", timeoutMs=timeout_ms, skip=skip,
+                                              since=result.get("cursor"))
+        return dumps(result)
 
     @mcp.tool()
     async def dialogue_wait(timeout_ms: int | None = None, skip: bool | None = None, since: int | None = None) -> str:
@@ -630,10 +673,19 @@ def build_server(manager, recorder=None, board=None):
         return dumps(await native("UI.list", menu=menu))
 
     @mcp.tool()
-    async def dialogue_start(ref_id: str | None = None) -> str:
-        """Start a conversation by activating an NPC (Dialogue.start); ref_id is hex, default the nearest living
-        actor. Returns once the dialogue menu is open (opened true); then call dialogue_wait for the greeting."""
-        return dumps(await native("Dialogue.start", refID=ref_id))
+    async def dialogue_start(ref_id: str | None = None, wait: bool = False, skip: bool = False,
+                             timeout_ms: int | None = None) -> str:
+        """Activate an NPC by hex ref_id (default nearest living actor). With wait=true, also return the
+        greeting and first topics. With wait=true and skip=true, capture speech and skip the remaining audio."""
+        cursor = None
+        if wait:
+            if manager.methods and not manager.has_method("Dialogue.waitIdle"):
+                raise GameError(UNAVAILABLE.format("Dialogue.waitIdle"))
+            cursor = (await native("Dialogue.state")).get("cursor")
+        result = await native("Dialogue.start", refID=ref_id)
+        if wait and result.get("opened"):
+            result["dialogue"] = await native("Dialogue.waitIdle", timeoutMs=timeout_ms, skip=skip, since=cursor)
+        return dumps(result)
 
     @mcp.tool()
     async def screenshot(max_width: int | None = None, format: str | None = None, quality: int | None = None,

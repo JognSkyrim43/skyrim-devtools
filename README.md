@@ -73,6 +73,16 @@ screenshot {}                                    (image)
 game_stop {}                                     {"phase":"stopped","cleanExit":true}
 ~~~
 
+## Automatic playtesting with agents
+
+Start once with `game_start {save: "Fixture"}`. When a save is specified, the call waits for input to be ready.
+Use `load_save` or `reload` to reset the fixture between cases in the same process. Use `console_batch` for
+ordered setup and queries, and `dialogue_select {index: 0, wait: true, skip: true}` when testing topics and
+responses without waiting for voice audio. Capture screenshots for visual assertions and compare structured
+state for quest, inventory and dialogue checks. Finish with `game_stop`.
+
+See the [tool reference](docs/skyrim-use.md#automatic-playtesting-with-agents) for the response and timing fields.
+
 ## Documentation
 
 - [docs/skyrim-use.md](docs/skyrim-use.md): tools, alerts, combat, perception, dialogue, performance, showcase video

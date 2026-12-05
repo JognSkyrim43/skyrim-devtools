@@ -41,6 +41,12 @@ HINTS = {
 }
 
 
+def input_ready(snapshot):
+    """The post-load result precedes the fade, and busy snapshots carry cached menus."""
+    return bool(snapshot.get("playable") and not snapshot.get("uiBusy") and
+                all(menu["name"] != "Fader Menu" for menu in snapshot.get("menus", [])))
+
+
 def curated_methods():
     """Native methods the curated MCP tools call, read from the tool sources so the list cannot go stale."""
     names = set()
@@ -192,7 +198,7 @@ class GameManager:
                 self.phase = "starting"
                 self.mode = "headless" if headless else "windowed"
                 try:
-                    await self._launch(save)
+                    loaded = await self._launch(save)
                     break
                 except BaseException as error:
                     if isinstance(error, StartStalled) and stalls < STALL_RETRIES:
@@ -211,6 +217,8 @@ class GameManager:
                         raise
                     raise GameError(f"game_start failed: {type(error).__name__}: {error}") from error
             result = await self._status_locked(note="game started")
+            if loaded is not None:
+                result["loadedSave"] = loaded
             if retries:
                 result["startRetries"] = retries
             return result
@@ -260,7 +268,7 @@ class GameManager:
         # a link that drops while the plugin is still coming up is reopened; a dead game is left to start()
         for attempt in range(4):
             try:
-                await self._attach()
+                await self._attach(startup=True)
                 self.info = await observe(self._get_info, lambda s: s["dataLoaded"], "Game data", 120)
                 await self._subscribe()
                 break
@@ -278,7 +286,7 @@ class GameManager:
         self.phase = "running"
         self.keepalive_task = asyncio.create_task(self._keepalive())
         if save:
-            await self._load_save_locked(save)
+            return await self.load_save("Session.loadSave", name=save, _call=self.session.call)
 
     async def _quiet_vanity_camera(self):
         """The idle orbit camera starts after a couple of minutes without input, which is most of an agent's
@@ -302,18 +310,27 @@ class GameManager:
                 raise RpcError(NOT_READY, "UI not answering yet") from error
             raise
 
-    async def _attach(self):
+    async def _attach(self, *, startup=False):
         self.tunnel = await self.host.tunnel(self.port)
-        socket = None
-        # the forward needs a moment to accept connections
-        for attempt in range(20):
+        # On a large modlist the process can exist for a while before the plugin listens.
+        budget = getattr(self.host, "plugin_listen_timeout", 24) if startup else 6
+        deadline = time.monotonic() + budget
+        next_status = time.monotonic() + 1
+        while True:
             try:
                 socket = await self._connect(self.host.local_port, self.token)
                 break
-            except OSError:
-                if attempt == 19:
+            except OSError as error:
+                now = time.monotonic()
+                if now >= deadline:
+                    if startup:
+                        raise GameError(f"Skyrim started but the plugin did not listen within {budget:g} s") from error
                     raise
-                await asyncio.sleep(0.3)
+                if startup and now >= next_status:
+                    if (await self._host_status()).get("phase") != "running":
+                        raise
+                    next_status = now + 1
+                await asyncio.sleep(min(0.3, deadline - now))
         self.session = Session(socket, self.session_id, event_limit=1)
         self.session.on_event(self._on_event)
 
@@ -323,9 +340,38 @@ class GameManager:
         self.subscribed = [name for name in names if name not in QUIET_EVENTS] or ["menuOpenClose", "loadGame", "cellChange"]
         await self.session.call("Events.subscribe", types=self.subscribed)
 
-    async def _load_save_locked(self, name):
-        await self.session.call("Session.loadSave", timeout=120, name=name, wait=True)
-        await observe(self._snapshot_raw, lambda s: s["playable"], "Save load", 90)
+    async def load_save(self, method, wait=True, *, _call=None, **params):
+        """Load once, optionally dismiss a host-specific load prompt, and wait out the fade."""
+        call = _call or self.call
+        if not wait:
+            return await call(method, timeout=120, wait=False, **params)
+
+        checkpoint = getattr(self.host, "save_load_checkpoint", None)
+        mark = checkpoint() if checkpoint else None
+        began = time.monotonic()
+        result = await call(method, timeout=120, wait=True, **params)
+        started = time.monotonic()
+
+        async def state():
+            if _call:
+                return await self._snapshot_raw()
+            try:
+                return await self.call("Events.snapshot")
+            except GameError as error:
+                if getattr(error, "rpc_code", None) in (NOT_READY, TIMEOUT):
+                    raise RpcError(NOT_READY, "UI not answering yet") from error
+                raise
+
+        prompt = await self.host.finish_save_load(call, mark) if mark is not None else None
+        epoch = result.get("loadEpoch")
+        await observe(state, lambda s: input_ready(s) and (epoch is None or s.get("loadEpoch") == epoch),
+                      "Post-load fade", 90)
+        result["playable"] = True
+        result["loadMs"] = round((started - began) * 1000)
+        result["postLoadMs"] = round((time.monotonic() - started) * 1000)
+        if prompt:
+            result["loadPrompt"] = prompt
+        return result
 
     async def _keepalive(self):
         while True:
@@ -464,6 +510,8 @@ class GameManager:
             path = result.get("stopPath") or ("graceful" if clean else result.get("phase") or "unknown")
             outcome = {"phase": "stopped", "cleanExit": clean, "path": path,
                        "host": {k: result.get(k) for k in ("phase", "exitCode", "reason")}}
+            if "playtestMode" in result:
+                outcome["playtestMode"] = result["playtestMode"]
             if result.get("phase") == "crashed":
                 self.crash = {"hostPhase": result.get("phase"), "reason": result.get("reason"),
                               "exitCode": result.get("exitCode")}
@@ -476,7 +524,7 @@ class GameManager:
         with contextlib.suppress(Exception):
             await self.host.stop_active()
 
-    async def call(self, method, timeout=None, **params):
+    async def call(self, method, timeout=None, *, retry_on_disconnect=True, **params):
         """Call a native method; transparently recovers a dropped link once."""
         if self.phase == "crashed":
             raise GameError(self._crash_text())
@@ -498,6 +546,8 @@ class GameManager:
                         recovered = self.alive
                 if not recovered:
                     raise GameError(self._crash_text()) from error
+                if not retry_on_disconnect:
+                    raise GameError(f"connection lost during {method}; it may already have run") from error
                 if attempt:
                     raise GameError(f"connection lost during {method}") from error
         raise GameError(f"connection lost during {method}")
