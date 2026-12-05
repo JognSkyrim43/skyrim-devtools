@@ -614,6 +614,9 @@ class GameManager:
                     if self.phase == "running":
                         await self._recover()
         result = await self._status_locked()
+        recovery_status = getattr(self.host, "override_recovery_status", None)
+        if recovery_status is not None and (recovery := await recovery_status()):
+            result["playtestRecovery"] = recovery
         if self.phase == "running":
             # read even when the link is dead: a hung game still shows its thread count and "not responding"
             result["health"] = await self.sample_health()

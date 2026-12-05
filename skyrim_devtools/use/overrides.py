@@ -2,32 +2,60 @@
 
 import asyncio
 from contextlib import asynccontextmanager, suppress
+from subprocess import TimeoutExpired
 
 from .manager import GameError
 
+RETRYABLE_REASONS = ("Skyrim or MO2 is running", "Another playtest mode transition is in progress")
+
 
 class PlaytestOverrides:
-    def __init__(self, hook, retry_delay=2):
+    def __init__(self, hook, retry_delay=2, manual_command=r"powershell -File .\playtest-mode.ps1 off"):
         self.hook = hook
         self.retry_delay = retry_delay
+        self.manual_command = manual_command
         self.restoration = None
         self.first_attempt = asyncio.Event()
+        self.manual_recovery = None
 
-    async def prepare(self, state):
-        """Before a new launch, check the marker even when the new session opts out."""
-        if self.hook is None:
-            return
+    async def _applied(self):
         try:
             ok, status = await asyncio.to_thread(self.hook, "status")
         except Exception as error:
             raise GameError(f"Could not check playtest overrides: {error}") from error
         if not ok or not status.startswith(("ON;", "OFF;")):
             raise GameError(f"Could not check playtest overrides: {status}")
+        return status.startswith("ON;")
+
+    async def recovery_status(self):
+        """Report a manual blocker until the hook confirms its marker has cleared."""
+        if self.manual_recovery:
+            with suppress(GameError):
+                if not await self._applied():
+                    self.manual_recovery = None
+        return self.manual_recovery
+
+    def _manual_error(self):
+        recovery = self.manual_recovery
+        return (f"Playtest override restoration needs manual review. {recovery['reason']} "
+                f"After resolving the reported error, run {recovery['manualCommand']}")
+
+    async def prepare(self, state):
+        """Before a new launch, check the marker even when the new session opts out."""
+        if self.hook is None:
+            return
+        applied = await self._applied()
+        if self.manual_recovery:
+            if applied:
+                raise GameError(self._manual_error())
+            self.manual_recovery = None
         if self.restoration and not self.restoration.done():
             raise GameError("Playtest override restoration is pending. Close Skyrim and MO2 before trying again.")
-        if status.startswith("ON;"):
+        if applied:
             self.restore(state)
             await self.wait_for_attempt()
+            if self.manual_recovery:
+                raise GameError(self._manual_error())
             if not self.restoration.done():
                 raise GameError(
                     f"{state['playtestMode']}. Close Skyrim and MO2 to let restoration finish before starting again.")
@@ -45,15 +73,17 @@ class PlaytestOverrides:
                 raise GameError(f"playtest-mode.ps1 on failed: {output}")
             state["playtestMode"] = output
             yield
-        except (Exception, asyncio.CancelledError):
+        except (Exception, asyncio.CancelledError) as error:
             self.restore(state, after=worker)
             # The first off attempt must follow the actual completion of on. Later retries can
             # outlive this call, and further cancellation can't stop the restoration task.
             await self.first_attempt.wait()
+            if self.manual_recovery and not isinstance(error, asyncio.CancelledError):
+                raise GameError(f"{error} {self._manual_error()}") from error
             raise
 
     def restore(self, state, after=None):
-        if self.restoration and not self.restoration.done():
+        if self.manual_recovery or (self.restoration and not self.restoration.done()):
             return
         self.first_attempt.clear()
         state["playtestMode"] = "Playtest override restoration pending"
@@ -72,10 +102,19 @@ class PlaytestOverrides:
         while True:
             try:
                 ok, output = await asyncio.to_thread(self.hook, "off")
+                retryable = any(reason in output for reason in RETRYABLE_REASONS)
+            except (TimeoutError, TimeoutExpired) as error:
+                ok, output, retryable = False, str(error), True
             except Exception as error:
-                ok, output = False, str(error)
+                ok, output, retryable = False, str(error), False
             if ok:
                 state["playtestMode"] = output
+                self.first_attempt.set()
+                return
+            if not retryable:
+                self.manual_recovery = {"reason": output or "The off hook failed without a reason.",
+                                        "manualCommand": self.manual_command}
+                state["playtestMode"] = self._manual_error()
                 self.first_attempt.set()
                 return
             state["playtestMode"] = f"Playtest override restoration pending: {output}"

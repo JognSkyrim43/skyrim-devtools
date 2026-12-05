@@ -76,3 +76,24 @@ class PlaytestOverridesTests(unittest.IsolatedAsyncioTestCase):
         overrides.restoration.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await overrides.restoration
+
+    async def test_permanent_hook_error_stops_and_reports_manual_recovery(self):
+        reason = "The OStimNet bundle override changed. Review it before restoring playtest mode."
+        hook = Mock(side_effect=[
+            (True, "ON; switches"), (False, reason),
+            (True, "ON; switches"), (True, "ON; switches"),
+            (True, "OFF; switches"),
+        ])
+        command = "powershell -File 'C:/playtest mode/playtest-mode.ps1' off"
+        overrides = PlaytestOverrides(hook, retry_delay=0, manual_command=command)
+        state = {}
+        for context in ("first launch", "later launch"):
+            with self.subTest(context=context):
+                with self.assertRaisesRegex(GameError, "bundle override changed") as caught:
+                    await overrides.prepare(state)
+                self.assertIn(command, str(caught.exception))
+                self.assertNotIn("Close Skyrim", str(caught.exception))
+                self.assertTrue(overrides.restoration.done())
+        self.assertEqual(await overrides.recovery_status(), {"reason": reason, "manualCommand": command})
+        self.assertIsNone(await overrides.recovery_status())
+        self.assertEqual([call.args for call in hook.call_args_list].count(("off",)), 1)
