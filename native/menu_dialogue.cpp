@@ -10,6 +10,7 @@
 #include "events.h"
 #include "menu_util.h"
 #include "methods.h"
+#include "state_common.h"
 
 #include <algorithm>
 #include <chrono>
@@ -94,6 +95,7 @@ namespace
         Clock::time_point began;
         Clock::time_point deadline;
         Clock::time_point openGrace;
+        std::string targetSpeaker;
         std::uint64_t since = 0;
         bool skip = false;
         bool sawOpen = false;
@@ -335,7 +337,8 @@ namespace
                     continue;
                 }
                 if (waiter.kind == Kind::Open) {
-                    if (status.open) {
+                    if (status.open && status.speaker.is_object() &&
+                        status.speaker.value("refId", "") == waiter.targetSpeaker) {
                         result = "open";
                     }
                 } else if (waiter.kind == Kind::Closed) {
@@ -682,23 +685,32 @@ DEVTOOLS_MODULE(MenuDialogue)
         const auto player = RE::PlayerCharacter::GetSingleton();
         RE::TESObjectREFR* target = nullptr;
         if (params.contains("refID")) {
-            const auto id = std::stoul(Require<std::string>(params, "refID"), nullptr, 16);
-            target = RE::TESForm::LookupByID<RE::TESObjectREFR>(static_cast<RE::FormID>(id));
-            if (!target) {
-                throw RpcError(code::notFound, "No reference has that ID");
-            }
+            target = view::RequireRef(params, "refID");
         } else {
             target = NearestTalker();
             if (!target) {
                 throw RpcError(code::notFound, "No living actor is loaded near the player");
             }
         }
+        const auto actor = target->As<RE::Actor>();
+        auto out = Describe(target);
+        out["distance"] = view::Round(player->GetPosition().GetDistance(target->GetPosition()));
+        out["loaded"] = target->Is3DLoaded();
+        out["disabled"] = target->IsDisabled() || target->IsDeleted();
+        out["activated"] = false;
+        out["opened"] = false;
+        if (!actor || actor->IsDead() || !target->Is3DLoaded() || out["disabled"] == true) {
+            out["reason"] = !actor ? "not-an-actor" : actor->IsDead() ? "actor-dead" :
+                out["disabled"] == true ? "actor-disabled" : "actor-unloaded";
+            reply->Ok(std::move(out));
+            return;
+        }
         const bool wait = Optional(params, "wait", true);
         MarkNow();
         const bool activated = target->ActivateRef(player, 0, nullptr, 0, false);
-        auto out = Describe(target);
         out["activated"] = activated;
         if (!wait || !activated) {
+            out["reason"] = activated ? "opening-not-checked" : "activation-rejected";
             reply->Ok(std::move(out));
             return;
         }
@@ -706,10 +718,16 @@ DEVTOOLS_MODULE(MenuDialogue)
         const auto now = Clock::now();
         Waiter waiter;
         waiter.kind = Kind::Open;
+        waiter.targetSpeaker = Hex(target);
         waiter.reply = std::make_shared<Reply>([reply, out](Json body) mutable {
             if (body.contains("result")) {
                 out["opened"] = body["result"].value("status", "") == "open";
                 out["phase"] = body["result"].value("status", "") == "open" ? "open" : "closed";
+                if (out["opened"] == false) {
+                    const auto& state = body["result"];
+                    out["reason"] = state.value("open", false) ? "different-speaker" : "menu-did-not-open";
+                    out["menuState"] = state;
+                }
                 reply->Ok(std::move(out));
             } else {
                 reply->Fail(body["error"].value("code", code::internal), body["error"].value("message", "failed"));

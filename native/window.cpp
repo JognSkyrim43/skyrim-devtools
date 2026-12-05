@@ -18,6 +18,30 @@ namespace
     std::mutex placementMutex;
     std::optional<RECT> original;
 
+    Json Focus()
+    {
+        const auto window = MainWindow();
+        if (!window) {
+            throw RpcError(code::notReady, "The game window does not exist yet");
+        }
+        if (!GetConfig().headless && GetForegroundWindow() != window) {
+            if (IsIconic(window)) {
+                ShowWindowAsync(window, SW_RESTORE);
+            }
+            SetForegroundWindow(window);
+        }
+        const auto owner = GetForegroundWindow();
+        DWORD pid = 0;
+        GetWindowThreadProcessId(owner, &pid);
+        wchar_t title[256]{};
+        GetWindowTextW(owner, title, 256);
+        char utf8[1024]{};
+        WideCharToMultiByte(CP_UTF8, 0, title, -1, utf8, sizeof(utf8), nullptr, nullptr);
+        return { { "ok", owner == window }, { "foreground", GameIsForeground() },
+            { "foregroundPid", pid }, { "foregroundTitle", utf8 },
+            { "gamePid", GetCurrentProcessId() }, { "headless", GetConfig().headless } };
+    }
+
     Json Place(const std::string& mode)
     {
         const auto window = MainWindow();
@@ -116,6 +140,10 @@ namespace
 
 DEVTOOLS_MODULE(Window)
 {
+    Register("Window.focus", [](const Json& params) {
+        AllowOnly(params, {});
+        return Focus();
+    }, { .thread = Thread::UI });
     devtools::Register("Window.info", [](const devtools::Json& params) {
         devtools::AllowOnly(params, {});
         return Info();

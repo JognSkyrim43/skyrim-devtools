@@ -133,6 +133,7 @@ class GameManager:
         self.drain_cursor = 0
         self.subscribed = []
         self.stale_cleared = []
+        self.launch = None
         self.health_watch = HealthWatch(self.config)
         self.health_sampled = 0.0
 
@@ -183,7 +184,15 @@ class GameManager:
         self.drain_cursor = max(self.drain_cursor, self.event_total - len(items)) + consumed
         return taken, lost, len(items) - consumed
 
-    async def start(self, headless=True, save=None):
+    def launch_plan(self, playtest_mode=None):
+        plan = getattr(self.host, "launch_plan", None)
+        if plan is not None:
+            return plan(playtest_mode)
+        if playtest_mode is True:
+            raise GameError("this host does not provide optional playtest overrides")
+        return {"profile": None, "playtestMode": False, "pendingOverrides": []}
+
+    async def start(self, headless=True, save=None, playtest_mode=None):
         """Launch the game. The engine occasionally dies within a second of launch (a null call on its audio
         thread, before any plugin code runs); such a start is repeated up to START_RETRIES times and reported
         under `startRetries`. A running game is reused; with `save`, that save is loaded in the same process."""
@@ -200,6 +209,7 @@ class GameManager:
         async with self.lock:
             if self.alive:
                 return await self._status_locked(note="game already running; reusing the session")
+            plan = self.launch_plan(playtest_mode)
             retries = []
             stalls = early_deaths = 0
             while True:
@@ -207,6 +217,7 @@ class GameManager:
                 self.reset()
                 self.phase = "starting"
                 self.mode = "headless" if headless else "windowed"
+                self.launch = plan
                 try:
                     loaded = await self._launch(save)
                     break
@@ -269,7 +280,8 @@ class GameManager:
             await require_active_logon(self.host)
         except LogonInactive as error:
             raise GameError(str(error)) from None
-        bootstrap = await self.host.command("start", mode=self.mode)
+        start_options = {"playtest_mode": self.launch["playtestMode"]} if hasattr(self.host, "launch_plan") else {}
+        bootstrap = await self.host.command("start", mode=self.mode, **start_options)
         self.session_id, self.token, self.port = bootstrap["sessionId"], bootstrap["token"], bootstrap["port"]
         self.stale_cleared = list(bootstrap.get("staleCleared") or [])
         if not re.fullmatch("[a-f0-9]{32}", self.session_id) or not re.fullmatch("[a-f0-9]{64}", self.token):
@@ -576,6 +588,8 @@ class GameManager:
             result["note"] = note
         if self.session_id:
             result.update(sessionId=self.session_id, mode=self.mode)
+        if self.launch is not None:
+            result["launch"] = self.launch
         if self.crash:
             result["crash"] = self.crash
         if self.alive:

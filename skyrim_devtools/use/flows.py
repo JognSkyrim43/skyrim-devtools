@@ -8,6 +8,7 @@ what happened, and report a mismatch as `ok: false` with the state found instead
 
 import asyncio
 import json
+import math
 import time
 
 from .manager import GameError, input_ready
@@ -81,6 +82,40 @@ def quest_failures(quest, stage=None, min_stage=None, status=None, objectives=No
     if status is not None and quest.get("status") != status:
         failures.append({"status": quest.get("status"), "expected": status})
     return failures + objective_failures(quest.get("objectives") or [], objectives)
+
+
+async def wait_for_arrival(manager, destination, editor_id, timeout_s, target_pos=None, tolerance=0):
+    """Wait for the actual destination and usable world input after an engine move."""
+    began = time.monotonic()
+    deadline = began + max(0, min(180, timeout_s))
+    state = {}
+    while True:
+        try:
+            budget = max(0.1, min(3, deadline - time.monotonic()))
+            player = await manager.call("Player.state", timeout=budget, retry_on_disconnect=False)
+            state = {key: player.get(key) for key in ("cell", "worldspace", "pos")}
+            current = state["cell"] or {}
+            if destination.get("formID"):
+                in_cell = current.get("formID") == destination["formID"]
+            else:
+                in_cell = bool(editor_id) and (current.get("editorID") or "").casefold() == editor_id.casefold()
+            position_ok = target_pos is None or (
+                state["pos"] is not None and math.dist(target_pos, state["pos"]) <= tolerance)
+            if in_cell and position_ok:
+                snapshot = await manager.call("Events.snapshot", timeout=budget, retry_on_disconnect=False)
+                if input_ready(snapshot):
+                    return {"ok": True, "arrived": True, "player": state,
+                            "waitedMs": round((time.monotonic() - began) * 1000)}
+        except TimeoutError:
+            pass
+        except GameError as error:
+            if error.rpc_code not in (-32004, -32008):
+                raise
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {"ok": False, "arrived": False, "reason": "destination-not-ready", "player": state,
+                    "waitedMs": round((time.monotonic() - began) * 1000)}
+        await asyncio.sleep(min(0.2, remaining))
 
 
 async def reply_after_select(native, picked, skip, timeout_ms=None, start_timeout=6.0):

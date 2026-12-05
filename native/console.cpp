@@ -7,6 +7,7 @@
 #include "events.h"
 #include "game.h"
 #include "methods.h"
+#include "state_common.h"
 
 #include <MinHook.h>
 
@@ -90,7 +91,7 @@ namespace
             return nullptr;
         }
         if (target != "selected") {
-            throw RpcError(code::invalidParams, "target is selected, player or none");
+            return view::RequireRef(params, "target");
         }
         hold = RE::Console::GetSelectedRef();
         return hold.get();

@@ -64,10 +64,19 @@ DEVTOOLS_MODULE(World)
             !std::ranges::all_of(cell, [](unsigned char c) { return std::isalnum(c) || c == '_'; })) {
             throw RpcError(code::invalidParams, "cell is an editor ID such as WhiterunBanneredMare");
         }
+        const auto form = view::FindByEditorId(cell);
+        const auto destination = form ? form->As<RE::TESObjectCELL>() : nullptr;
+        if (!destination) {
+            throw RpcError(code::notFound, "No cell has editor ID " + cell);
+        }
+        auto details = view::DescribeCell(destination);
+        if (const auto world = destination->GetRuntimeData().worldSpace) {
+            details["worldspaceFormID"] = view::Hex(world->GetFormID());
+        }
         // the fighters stay behind in the old cell, so the flag would otherwise outlive the fight
         const auto stopped = view::ClearPlayerCombat(view::RequirePlayer());
         const auto lines = console::Run("coc " + cell, nullptr);
-        return Json{ { "cell", cell }, { "lines", lines }, { "combatCleared", stopped } };
+        return Json{ { "cell", cell }, { "destination", std::move(details) }, { "lines", lines }, { "combatCleared", stopped } };
     // coc runs synchronously and a cell load on a heavy modlist takes over 30 s; answering earlier reports a failure for a load that succeeds
     }, { .thread = Thread::Main, .timeout = 180s });
 }

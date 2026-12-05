@@ -93,4 +93,15 @@ DEVTOOLS_MODULE(MenuMessageBox)
         RE::MessageBoxMenu::SelectOption(index);
         return Json{ { "answer", lastAnswer.load() }, { "selected", index }, { "text", box.buttons[index] }, { "messageText", box.text } };
     }, { .thread = Thread::UI });
+
+    Register("UI.messageBoxDismiss", [](const Json& params) {
+        AllowOnly(params, {});
+        const auto box = Read();
+        if (!box.cancellable || box.cancelIndex < 0 ||
+            static_cast<std::size_t>(box.cancelIndex) >= box.buttons.size()) {
+            return Json{ { "dismissed", false }, { "reason", "no-cancel-action" }, { "box", Describe(box) } };
+        }
+        RE::MessageBoxMenu::SelectOption(box.cancelIndex);
+        return Json{ { "dismissed", true }, { "index", box.cancelIndex }, { "text", box.buttons[box.cancelIndex] } };
+    }, { .thread = Thread::UI });
 }

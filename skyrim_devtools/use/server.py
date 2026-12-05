@@ -12,7 +12,7 @@ import time
 
 from mcp.server.fastmcp import FastMCP, Image
 
-from . import capture, combat, flows, modtest, perception, profile_tools, saves
+from . import capture, combat, flows, modtest, ostim, perception, profile_tools, saves
 from .alerts import AlertBoard
 from .manager import STUCK_CODE, GameError, GameManager, input_ready
 from .timeline import Recorder
@@ -39,6 +39,8 @@ MOVE_CAP_POLL_S = 2.0
 
 FPS_WARN = 30.0
 P99_WARN_MS = 100.0
+CONSOLE_TARGET = r"player|selected|none|(?:0[xX])?[0-9A-Fa-f]{1,8}"
+TUTORIAL_MENU = "Tutorial Menu"
 
 
 def perf_verdict(stats, hitches, seconds):
@@ -216,6 +218,7 @@ def build_server(manager, recorder=None, board=None):
 
     mcp = FastMCP("skyrim-use", instructions=INSTRUCTIONS, lifespan=lifespan)
     recorder.instrument(mcp, board)
+    ostim_wait = ostim.register(mcp, manager)
 
     async def native(method, **params):
         """Call a method that may be missing from the running plugin build."""
@@ -249,22 +252,40 @@ def build_server(manager, recorder=None, board=None):
     # ---- lifecycle ----------------------------------------------------------------------------
 
     @mcp.tool()
-    async def game_start(headless: bool = True, save: str | None = None, setup: list[str] | None = None) -> str:
+    async def game_start(headless: bool = True, save: str | None = None, setup: list[str] | None = None,
+                         playtest_mode: bool | None = None) -> str:
         """Launch Skyrim on the test PC and connect (30-90 s). headless=true renders no window.
         Optionally load `save` (a name from list_saves, no extension) and wait until the world is playable.
         Reuses a running game: its status is returned and, with `save`, that save is loaded in the same
         process (a few seconds instead of a relaunch). `setup` runs console commands after the load, as
         console_batch does. A crashed game is reported by game_status/any tool; call game_start again to
-        relaunch. With a window (headless=false), call perf_check next: a slideshow game wastes the session."""
+        relaunch. playtest_mode=false skips optional mod overrides on hosts that support them; omission uses the
+        host default. Use game_launch_plan to inspect the profile and overrides before launching."""
         launching = not manager.alive
         if launching:
             board.forget_native()
-        status = await manager.start(headless=headless, save=save)
+        status = await manager.start(headless=headless, save=save, playtest_mode=playtest_mode)
         if launching:
             await sync_alerts()
         if setup:
             status["setup"] = await run_console_batch(setup, "none")
         return dumps(status)
+
+    @mcp.tool()
+    async def game_launch_plan(playtest_mode: bool | None = None) -> str:
+        """Report the selected profile and optional overrides for the next launch without starting anything."""
+        return dumps(manager.launch_plan(playtest_mode))
+
+    @mcp.tool()
+    async def game_focus(timeout_s: float = 2) -> str:
+        """Request the Skyrim window in the foreground and verify its owner. Windows can refuse the request.
+        Returns ok, the foreground title and PID, and the Skyrim PID. Leaves a headless window in place."""
+        deadline = time.monotonic() + max(0.0, min(timeout_s, 5.0))
+        while True:
+            state = await native("Window.focus")
+            if state["ok"] or state["headless"] or time.monotonic() >= deadline:
+                return dumps(state)
+            await asyncio.sleep(0.15)
 
     @mcp.tool()
     async def game_stop(grace_seconds: int = 12) -> str:
@@ -291,14 +312,13 @@ def build_server(manager, recorder=None, board=None):
 
     async def run_console_batch(commands, target):
         """Run ordered console commands; stops at the first RPC failure and reports its index."""
-        targets = {"player", "selected", "none"}
-        if target not in targets or not 1 <= len(commands) <= 32:
-            raise GameError("give 1-32 commands and a target of player, selected or none")
+        if not re.fullmatch(CONSOLE_TARGET, target) or not 1 <= len(commands) <= 32:
+            raise GameError("give 1-32 commands and a target of player, selected, none or a hex reference ID")
         steps = []
         for command in commands:
             if not command.strip() or len(command.splitlines()) != 1 or "\r" in command or "\n" in command:
                 raise GameError("each console command must be a nonempty single line")
-            match = re.fullmatch(r"@(player|selected|none)[ \t]+(.+)", command)
+            match = re.fullmatch(rf"@({CONSOLE_TARGET})[ \t]+(.+)", command)
             step_target, step_command = match.groups() if match else (target, command)
             if not step_command.strip() or step_command.startswith("@"):
                 raise GameError("invalid console command or target prefix")
@@ -344,8 +364,10 @@ def build_server(manager, recorder=None, board=None):
     @mcp.tool()
     async def console(command: str, target: str = "selected") -> str:
         """Run a Skyrim console command and return the lines it printed. target: `selected` (the reference
-        picked in the console, default), `player` (use for GetAV/AddItem/player.* style commands) or `none`.
+        picked in the console, default), `player`, `none`, or a hex reference ID (requires the updated DLL).
         Needs a loaded world."""
+        if not re.fullmatch(CONSOLE_TARGET, target):
+            raise GameError("target is player, selected, none or a hex reference ID")
         async with console_lock:
             result = await manager.call("Console.execute", command=command, target=target)
         return "\n".join(result["lines"]) or "(no output)"
@@ -353,35 +375,44 @@ def build_server(manager, recorder=None, board=None):
     @mcp.tool()
     async def console_batch(commands: list[str], target: str = "none") -> str:
         """Run 1-32 ordered console commands and return each one's output. A command can start with
-        @player, @selected or @none to override target. Use for setup and queries that need no wait
+        @player, @selected, @none or a hex reference ID such as @0001C1A6 to override target.
+        Hex targets require the updated DLL. Use for setup and queries that need no wait
         between commands. Stops at the first RPC failure and reports the failed index and prior results.
         Skyrim can print command errors as ordinary output, so check each result when asserting a change."""
         return dumps(await run_console_batch(commands, target))
 
     # ---- input --------------------------------------------------------------------------------
 
+    async def check_foreground(required, phase="tap"):
+        if required and phase != "up" and not (await manager.call("Events.snapshot")).get("foreground"):
+            raise GameError("Skyrim is not in the foreground; use game_focus and retry")
+
     @mcp.tool()
-    async def press_key(key: str, phase: str = "tap", hold_ms: int = 60) -> str:
+    async def press_key(key: str, phase: str = "tap", hold_ms: int = 60, require_foreground: bool = False) -> str:
         """Inject a keyboard key (name like Tab, E, W, Escape, Grave, F1, or DirectInput scancode 1-255).
         phase `tap` presses and releases after hold_ms (0-10000 ms) and returns once released; use a long
         hold_ms to walk (W for 1500) or hold. `down`/`up` hold across calls; press_release_all frees stuck keys.
         Ignored during load fades; menus ignore it for ~0.3 s after opening. Menu lists (inventory, magic,
         journal) do not take key presses for navigation: use press_control (Accept, Cancel, Up, Down, Left,
-        Right) or ui_select_item instead."""
+        Right) or ui_select_item instead. require_foreground=true checks focus before input."""
+        await check_foreground(require_foreground, phase)
         return dumps(await manager.call("Input.key", key=key, phase=phase, holdMs=hold_ms))
 
     @mcp.tool()
-    async def press_control(name: str, phase: str = "tap", hold_ms: int = 60) -> str:
+    async def press_control(name: str, phase: str = "tap", hold_ms: int = 60, require_foreground: bool = False) -> str:
         """Fire a game control by user-event name (Activate, Journal, Tween Menu, Jump, Sneak, Forward,
         Ready Weapon ...), resolved to whatever key is bound in the current input context. Preferred over
         press_key because it works inside menus too: Accept, Cancel, Up, Down, Left, Right move through the
-        inventory, magic and journal lists. hold_ms 0-10000."""
+        inventory, magic and journal lists. hold_ms 0-10000. require_foreground=true checks focus before input."""
+        await check_foreground(require_foreground, phase)
         return dumps(await manager.call("Input.control", name=name, phase=phase, holdMs=hold_ms))
 
     @mcp.tool()
-    async def mouse(dx: int = 0, dy: int = 0, button: str | None = None, phase: str = "tap", hold_ms: int = 60) -> str:
+    async def mouse(dx: int = 0, dy: int = 0, button: str | None = None, phase: str = "tap", hold_ms: int = 60,
+                    require_foreground: bool = False) -> str:
         """Relative mouse motion in pixels (dx right, dy down) or a button click (`left`, `right`, `middle`).
-        Give either motion or a button. For turning the camera, prefer look."""
+        Give either motion or a button. For turning the camera, prefer look. require_foreground=true checks focus."""
+        await check_foreground(require_foreground, phase if button else "tap")
         params = {"button": button, "phase": phase, "holdMs": hold_ms} if button else {"dx": dx, "dy": dy}
         return dumps(await manager.call("Input.mouse", **params))
 
@@ -425,10 +456,33 @@ def build_server(manager, recorder=None, board=None):
         return await loaded_with_setup("Session.reload", wait, setup)
 
     @mcp.tool()
-    async def center_on_cell(cell: str) -> str:
-        """Teleport the player to a cell by editor id (console `coc`), e.g. WhiterunBanneredMare. Returns console lines and `combatCleared`: how many actors
-        fighting the player were stopped, because the combat state would otherwise follow the player away."""
-        return dumps(await manager.call("World.centerOnCell", cell=cell))
+    async def center_on_cell(cell: str, timeout_s: float = 60) -> str:
+        """Teleport by cell editor ID and verify that the requested cell is playable. Reports the last cell,
+        worldspace and position, including on timeout. timeout_s is the arrival check after the engine
+        accepts the request. Unknown cells are rejected before moving when Form.get is available."""
+        if not re.fullmatch(r"[A-Za-z0-9_]{1,128}", cell):
+            raise GameError("cell must be a cell editor ID such as WhiterunBanneredMare")
+        destination = {}
+        if manager.has_method("Form.get"):
+            destination = await native("Form.get", editorID=cell)
+            if "interior" not in destination:
+                raise GameError(f"{cell!r} is not a cell editor ID")
+        result = await manager.call("World.centerOnCell", timeout=185, retry_on_disconnect=False, cell=cell)
+        destination = result.get("destination") or destination
+        result.update(await flows.wait_for_arrival(manager, destination, cell, timeout_s))
+        return dumps(result)
+
+    @mcp.tool()
+    async def travel_to_ref(ref_id: str, tolerance: float = 128, timeout_s: float = 60) -> str:
+        """Teleport to a hex reference ID and wait for its cell and position (tolerance in game units).
+        Reports the destination and last player reading on timeout."""
+        target = await native("Ref.get", refID=ref_id)
+        if not target.get("cell") or not target.get("pos"):
+            raise GameError("the reference has no destination cell or position")
+        result = await manager.call("Player.teleport", retry_on_disconnect=False, refID=ref_id)
+        result.update(await flows.wait_for_arrival(manager, target["cell"], None, timeout_s,
+                                                   target["pos"], max(1, min(1000, tolerance))))
+        return dumps(result)
 
     # ---- waiting and events -------------------------------------------------------------------
 
@@ -610,6 +664,36 @@ def build_server(manager, recorder=None, board=None):
         return dumps(await native("UI.messageBoxSelect", index=index, text=text))
 
     @mcp.tool()
+    async def popup_inspect(tutorial_details: bool = False) -> str:
+        """Inspect vanilla message boxes and identify open Tutorial Menus, including their input context."""
+        box = await native("UI.messageBox")
+        menus = await manager.call("UI.listMenus")
+        tutorial = next((menu for menu in menus if menu["open"] and menu["name"] == TUTORIAL_MENU), None)
+        result = {"messageBox": box, "tutorial": tutorial}
+        if tutorial and tutorial_details:
+            result["tutorialUI"] = await native("UI.dump", menu=TUTORIAL_MENU, depth=3)
+        return dumps(result)
+
+    @mcp.tool()
+    async def popup_dismiss() -> str:
+        """Use the active message box's designated cancel button or close the vanilla Tutorial Menu.
+        Verifies closure and leaves popups without a cancel action open."""
+        box = await native("UI.messageBox")
+        if box.get("open"):
+            result = await native("UI.messageBoxDismiss")
+            menu = "MessageBoxMenu"
+            if not result["dismissed"]:
+                return dumps({**result, "ok": False, "menu": menu})
+        else:
+            menus = await manager.call("UI.listMenus")
+            menu = TUTORIAL_MENU
+            if not any(m["name"] == menu and m["open"] for m in menus):
+                return dumps({"ok": False, "reason": "no-supported-popup"})
+            result = await manager.call("UI.closeMenu", name=menu, wait=True)
+        state = json.loads(await wait_for(menu_closed=menu, timeout_s=3))
+        return dumps({**result, "ok": state["ok"], "menu": menu, "state": state["state"]})
+
+    @mcp.tool()
     async def dialogue_state() -> str:
         """Current conversation (Dialogue.state): phase (closed, npc-speaking, speaking, advancing, topics,
         submenu), selectable, speaker, topics with 0-based index, the last spoken line and a cursor. Works for
@@ -618,15 +702,24 @@ def build_server(manager, recorder=None, board=None):
 
     @mcp.tool()
     async def dialogue_select(index: int | None = None, text: str | None = None, wait: bool = False,
-                              skip: bool = False, timeout_ms: int | None = None) -> str:
+                              skip: bool = False, timeout_ms: int | None = None,
+                              wait_for_story: str | None = None, story_version: str | None = None,
+                              story_timeout_s: float = 30) -> str:
         """Choose a dialogue topic by 0-based index from dialogue_state, or by its text (Dialogue.select).
         Refused while a line is still being spoken; call dialogue_wait first. Then call dialogue_wait to
         collect the NPC's reply and the next topics, or pass wait=true to combine those steps. With
-        wait=true, skip=true captures the lines but skips the rest of their audio."""
+        wait=true, skip=true captures the lines but skips the rest of their audio. wait_for_story marks
+        the OStim VN log before the click and waits for that story's actual scene instead of dialogue idle."""
+        if story_version and not wait_for_story:
+            raise GameError("story_version needs wait_for_story")
         if wait and manager.methods and not manager.has_method("Dialogue.waitIdle"):
             raise GameError(UNAVAILABLE.format("Dialogue.waitIdle"))
+        cursor = json.loads(await ostim_wait("mark"))["cursor"] if wait_for_story else None
         result = await native("Dialogue.select", index=index, text=text)
-        if wait and result.get("called"):
+        if cursor and result.get("called"):
+            result["ostim"] = json.loads(await ostim_wait("start", story=wait_for_story, version=story_version,
+                                                         since=cursor, timeout_s=story_timeout_s))
+        elif wait and result.get("called"):
             result["dialogue"] = await flows.reply_after_select(native, result, skip, timeout_ms)
         return dumps(result)
 
@@ -695,17 +788,41 @@ def build_server(manager, recorder=None, board=None):
 
     @mcp.tool()
     async def dialogue_start(ref_id: str | None = None, wait: bool = False, skip: bool = False,
-                             timeout_ms: int | None = None) -> str:
+                             timeout_ms: int | None = None, quest: str | None = None,
+                             topic: str | None = None) -> str:
         """Activate an NPC by hex ref_id (default nearest living actor). With wait=true, also return the
-        greeting and first topics. With wait=true and skip=true, capture speech and skip the remaining audio."""
+        greeting and first topics. With wait=true and skip=true, capture speech and skip the remaining audio.
+        On failure, optional quest and topic substrings show matching records and their passing conditions."""
+        event_cursor = manager.event_total
         cursor = None
         if wait:
             if manager.methods and not manager.has_method("Dialogue.waitIdle"):
                 raise GameError(UNAVAILABLE.format("Dialogue.waitIdle"))
             cursor = (await native("Dialogue.state")).get("cursor")
         result = await native("Dialogue.start", refID=ref_id)
+        if not result.get("opened"):
+            state = await native("Dialogue.state")
+            expected = ref_id or result.get("refId")
+            if state.get("open") and expected and flows.is_speaker(state.get("speaker"), expected, result.get("name")):
+                result.update(opened=True)
+                result.pop("reason", None)
+            else:
+                result.setdefault("reason", "menu-did-not-open" if result.get("activated") else "activation-rejected")
+                result["menuState"] = state
         if wait and result.get("opened"):
             result["dialogue"] = await native("Dialogue.waitIdle", timeoutMs=timeout_ms, skip=skip, since=cursor)
+        if not result.get("opened") and (quest or topic) and (ref_id or result.get("refId")):
+            try:
+                catalog = await native("Dialogue.topics", refID=ref_id or result["refId"],
+                                       quest=quest, includeGeneric=True, kinds=["player"], limit=300, responses=False)
+                result["matchingTopics"] = [entry for entry in catalog.get("topics", [])
+                                            if not topic or topic.casefold() in (entry.get("text") or "").casefold()][:12]
+                result["topicCatalogTruncated"] = catalog.get("truncated", False)
+            except GameError as error:
+                result["topicLookupError"] = str(error)
+        events, _ = manager.events_since(event_cursor)
+        result["lastMenuTransition"] = next((event["data"] for event in reversed(events)
+                                             if event["type"] == "menuOpenClose"), None)
         return dumps(result)
 
     @mcp.tool()

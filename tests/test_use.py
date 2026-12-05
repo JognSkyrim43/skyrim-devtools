@@ -3,6 +3,7 @@ import base64
 import json
 import tempfile
 import unittest
+from pathlib import Path
 
 from skyrim_devtools.use import flows
 from skyrim_devtools.use.manager import GameError, GameManager
@@ -250,6 +251,131 @@ class UseTests(unittest.TestCase):
             with self.assertRaisesRegex(Exception, "single line"):
                 await h.text("console_batch", commands=["getstage Quest", "foo\nbar"])
             self.assertEqual(sum(method == "Console.execute" for method, _ in h.sockets[0].calls), 2)
+            await h.text("game_stop")
+        run(scenario())
+
+    def test_console_batch_passes_hex_targets_without_prid(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start", save="Fixture")
+            await h.text("console_batch", target="0x14", commands=["getav health", "@FE012ABC GetDisabled"])
+            calls = [params for method, params in h.sockets[0].calls if method == "Console.execute"]
+            self.assertEqual(calls, [{"command": "getav health", "target": "0x14"},
+                                     {"command": "GetDisabled", "target": "FE012ABC"}])
+            await h.text("game_stop")
+        run(scenario())
+
+    def test_launch_plan_and_override_opt_out_reach_host(self):
+        async def scenario():
+            h = Harness()
+            h.host.launch_plan = lambda mode: {"profile": "Minimal-devtools", "playtestMode": mode is not False,
+                                                "pendingOverrides": [] if mode is False else ["override"]}
+            calls = []
+            original = h.host.command
+
+            async def command(action, *args, playtest_mode=None, **kwargs):
+                if action == "start":
+                    calls.append(playtest_mode)
+                return await original(action, *args, **kwargs)
+
+            h.host.command = command
+            plan = json.loads(await h.text("game_launch_plan", playtest_mode=False))
+            self.assertFalse(h.host.commands)
+            self.assertEqual(plan["pendingOverrides"], [])
+            result = json.loads(await h.text("game_start", playtest_mode=False))
+            self.assertEqual(result["launch"], plan)
+            await h.text("game_start", playtest_mode=True)
+            self.assertEqual(calls, [False])
+            await h.text("game_stop")
+        run(scenario())
+
+    def test_game_focus_returns_owner_and_input_can_require_focus(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start", save="Fixture")
+            h.manager.methods["Window.focus"] = {}
+            socket = h.sockets[0]
+            socket.results["Window.focus"] = {"ok": False, "headless": False, "foregroundPid": 42, "gamePid": 7}
+            focus = json.loads(await h.text("game_focus", timeout_s=0))
+            self.assertEqual(focus["foregroundPid"], 42)
+            with self.assertRaisesRegex(Exception, "not in the foreground"):
+                await h.text("press_key", key="Tab", require_foreground=True)
+            self.assertFalse(any(method == "Input.key" for method, _ in socket.calls))
+            await h.text("press_key", key="Tab", phase="up", require_foreground=True)
+            self.assertTrue(any(method == "Input.key" for method, _ in socket.calls))
+            await h.text("game_stop")
+        run(scenario())
+
+    def test_travel_rejects_unknown_cell_and_waits_through_old_snapshot(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start", save="Fixture")
+            h.manager.methods.update({method: {} for method in ("World.centerOnCell", "Form.get")})
+            socket = h.sockets[0]
+            socket.errors["Form.get"] = {"code": -32010, "message": "Unknown editor ID"}
+            with self.assertRaisesRegex(Exception, "Unknown editor ID"):
+                await h.text("center_on_cell", cell="Misspelled")
+            self.assertNotIn("World.centerOnCell", [m for m, _ in socket.calls])
+            del socket.errors["Form.get"]
+            socket.results["Form.get"] = {"formID": "00009999", "interior": True}
+            socket.results["Player.state"] = [
+                {"cell": {"formID": "00008888"}, "pos": [1, 2, 3]},
+                {"cell": {"formID": "00009999"}, "pos": [4, 5, 6]}]
+            result = json.loads(await h.text("center_on_cell", cell="Midden"))
+            self.assertTrue(result["arrived"], result)
+            self.assertEqual(result["player"]["pos"], [4, 5, 6])
+            self.assertEqual([m for m, _ in socket.calls].count("Player.state"), 2)
+            await h.text("game_stop")
+        run(scenario())
+
+    def test_dialogue_wait_for_story_ignores_older_start_and_correlates_end(self):
+        async def scenario(path):
+            h = Harness()
+            h.manager.config["ostimLog"] = str(path)
+            path.write_text("scene start (thread 0, Old) - script invitation\nshow (scene start)\n"
+                            "scene end (thread 0)\nhide (scene end)\n")
+            await h.text("game_start", save="Fixture")
+            original = h.manager.call
+
+            async def call(method, **params):
+                if method == "Dialogue.select":
+                    with path.open("a") as handle:
+                        handle.write("scene start (thread 0): metadata [osv:script=invitation,osv:run=run-2]\n"
+                                     "scene start (thread 0): story invitation plays its version invitation-2\n"
+                                     "scene start (thread 0, Actual) - script invitation-2\nshow (scene start)\n")
+                    return {"called": True}
+                return await original(method, **params)
+
+            h.manager.call = call
+            start = json.loads(await h.text("dialogue_select", index=0, wait_for_story="invitation",
+                                           story_version="invitation-2", story_timeout_s=0))
+            self.assertTrue(start["ostim"]["ok"], start)
+            self.assertEqual(start["ostim"]["state"]["runId"], "run-2")
+            with path.open("a") as handle:
+                handle.write('ModEvent OSV_ScriptRunEnd ({"run":"run-2","script":"invitation-2"}, 1)\n')
+            running = json.loads(await h.text("ostim_wait", action="end", run_id="run-2", timeout_s=0))
+            self.assertFalse(running["ok"])
+            self.assertEqual(running["state"]["runResult"], 1)
+            with path.open("a") as handle:
+                handle.write("scene end (thread 0)\nhide (scene end)\n")
+            ended = json.loads(await h.text("ostim_wait", action="end", run_id="run-2", timeout_s=0))
+            self.assertTrue(ended["ok"], ended)
+            await h.text("game_stop")
+        with tempfile.TemporaryDirectory() as folder:
+            run(scenario(Path(folder) / "OStimVN.log"))
+
+    def test_popup_dismiss_refuses_non_cancelable_message_box(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start", save="Fixture")
+            h.manager.methods.update({method: {} for method in ("UI.messageBox", "UI.messageBoxDismiss")})
+            socket = h.sockets[0]
+            socket.results["UI.messageBox"] = {"open": True}
+            socket.results["UI.messageBoxDismiss"] = {"dismissed": False, "reason": "no-cancel-action"}
+            result = json.loads(await h.text("popup_dismiss"))
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["reason"], "no-cancel-action")
+            self.assertNotIn("UI.messageBoxSelect", [m for m, _ in socket.calls])
             await h.text("game_stop")
         run(scenario())
 
