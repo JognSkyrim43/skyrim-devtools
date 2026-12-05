@@ -113,6 +113,12 @@ namespace
     std::optional<Clock::time_point> speakingSince;
     std::optional<Clock::time_point> overlaySince;
     std::uint64_t speakStartSeq = 0;
+    // A topic was just picked. The engine can take seconds (slow frames, voice loading) to start the reply while
+    // the list still looks selectable, so until the reply shows, waitIdle must not report the old list as settled.
+    // Both are touched only on the UI thread (Dialogue.select and Tick).
+    constexpr auto replyStartLimit = 6s;
+    std::optional<Clock::time_point> pickedAt;
+    std::uint64_t pickedSeq = 0;
     std::atomic_bool tickPending = false;
     std::atomic_bool watcherStarted = false;
 
@@ -281,7 +287,18 @@ namespace
         } else {
             speakingSince.reset();
         }
-        const bool settled = selectableSince && now - *selectableSince >= settleTime;
+        if (pickedAt) {
+            std::uint64_t seq = 0;
+            {
+                std::lock_guard lock(sharedMutex);
+                seq = lineSeq;
+            }
+            if (!status.open || status.transition || !status.overlay.empty() || seq > pickedSeq ||
+                now - *pickedAt >= replyStartLimit) {
+                pickedAt.reset();
+            }
+        }
+        const bool settled = !pickedAt && selectableSince && now - *selectableSince >= settleTime;
         if (status.overlay.empty()) {
             overlaySince.reset();
         } else if (!overlaySince) {
@@ -603,6 +620,10 @@ DEVTOOLS_MODULE(MenuDialogue)
         // The menu's own TopicClicked handler, the one a player's click reaches through GameDelegate.
         const bool called = menu::CallDelegate(*view, "TopicClicked", { RE::GFxValue(static_cast<double>(status.topics[pick].index)) });
         std::lock_guard lock(sharedMutex);
+        if (called) {
+            pickedAt = Clock::now();
+            pickedSeq = lineSeq;
+        }
         return Json{ { "index", status.topics[pick].index }, { "text", status.topics[pick].text }, { "called", called }, { "cursor", lineSeq } };
     }, { .thread = Thread::UI });
 
