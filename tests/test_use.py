@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 
+from skyrim_devtools.use import flows
 from skyrim_devtools.use.manager import GameError, GameManager
 from skyrim_devtools.use.perception import crop_rect, zoomed_fov
 from skyrim_devtools.use.server import build_server, dig, perf_verdict
@@ -60,7 +61,9 @@ class FakeSocket:
         if method in self.errors:
             reply["error"] = self.errors[method]
         elif method in self.results:
-            reply["result"] = self.results[method]
+            result = self.results[method]
+            # A list is a sequence of replies; its last one repeats.
+            reply["result"] = (result.pop(0) if len(result) > 1 else result[0]) if isinstance(result, list) else result
         elif method == "Session.getInfo":
             reply["result"] = {"protocol": 2, "dataLoaded": True, "loadEpoch": self.epoch, "headless": True,
                                "capabilities": ["input"], "methods": [{"name": m, "thread": "any", "timeoutMs": 1} for m in METHODS]}
@@ -338,6 +341,48 @@ class UseTests(unittest.TestCase):
             self.assertNotIn("Player.teleport", [m for m, _ in socket.calls])
             await h.text("game_stop")
         run(scenario())
+
+    def test_talk_to_continues_or_closes_an_open_conversation(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start", save="Fixture")
+            socket = self.flows_harness(h)
+            socket.results["Dialogue.state"] = {"open": True, "selectable": True, "status": "topics", "cursor": 5,
+                                                "speaker": {"name": "Faralda", "refId": "0001C19F"},
+                                                "topics": [{"index": 0, "text": "Can I join the College?"}]}
+            same = json.loads(await h.text("talk_to", npc="Faralda"))
+            self.assertTrue(same["ok"], same)
+            self.assertEqual(same["steps"], [])
+            self.assertNotIn("Dialogue.close", [m for m, _ in socket.calls])
+            socket.results["Dialogue.state"]["speaker"] = {"name": "Orgnar", "refId": "00013486"}
+            other = json.loads(await h.text("talk_to", npc="Faralda"))
+            self.assertTrue(other["ok"], other)
+            self.assertIn("Dialogue.close", [m for m, _ in socket.calls])
+            await h.text("game_stop")
+        run(scenario())
+
+    def test_talk_to_retries_a_start_that_did_not_open(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start", save="Fixture")
+            socket = self.flows_harness(h)
+            socket.results["Dialogue.start"] = [{"activated": True, "opened": False}, {"opened": True}]
+            result = json.loads(await h.text("talk_to", npc="Faralda"))
+            self.assertTrue(result["ok"], result)
+            self.assertEqual([m for m, _ in socket.calls].count("Dialogue.start"), 2)
+            socket.results["Dialogue.start"] = [{"activated": True, "opened": False}]
+            failed = json.loads(await h.text("talk_to", npc="Faralda"))
+            self.assertFalse(failed["ok"])
+            self.assertEqual([m for m, _ in socket.calls].count("Dialogue.start"), 2 + flows.START_ATTEMPTS)
+            await h.text("game_stop")
+        run(scenario())
+
+    def test_is_speaker(self):
+        self.assertTrue(flows.is_speaker({"name": "Orgnar", "refId": "00013486"}, "13486", "Someone"))
+        self.assertFalse(flows.is_speaker({"name": "Orgnar", "refId": "00013486"}, "0001C19F", "Orgnar"))
+        self.assertTrue(flows.is_speaker({"name": "Orgnar"}, "00013486", "orgnar"))
+        self.assertTrue(flows.is_speaker("Orgnar", None, "Orgnar"))
+        self.assertFalse(flows.is_speaker(None, "00013486", "Orgnar"))
 
     def test_quest_check_sets_the_stage_and_waits_for_objectives(self):
         async def scenario():

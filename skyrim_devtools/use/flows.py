@@ -15,6 +15,7 @@ from .modtest import HEX_ID
 
 APPROACH_DISTANCE = 400.0
 SEARCH_RADIUS = 6000
+START_ATTEMPTS = 3
 SHOWN_STATES = {"displayed", "completedDisplayed", "failedDisplayed"}
 
 
@@ -40,6 +41,15 @@ def pick_actor(refs, npc):
     exact = [r for r in living if (r.get("name") or "").lower() == name]
     partial = [r for r in living if name in (r.get("name") or "").lower()]
     return (exact or partial or [None])[0]
+
+
+def is_speaker(speaker, ref_id, name):
+    """Whether Dialogue.state's speaker ({name, refId}) is this actor: the reference id decides when both have one."""
+    if isinstance(speaker, dict):
+        if speaker.get("refId") and ref_id:
+            return speaker["refId"].upper().lstrip("0") == str(ref_id).upper().replace("0X", "").lstrip("0")
+        speaker = speaker.get("name")
+    return bool(speaker) and bool(name) and str(speaker).lower() == name.lower()
 
 
 def objective_failures(objectives, expected):
@@ -121,7 +131,7 @@ def register(mcp, native, manager):
         result = {"ok": True, "npc": {"refID": ref_id, "name": name, "distance": target.get("distance")}, "steps": []}
 
         state = await native("Dialogue.state")
-        continuing = bool(state.get("open")) and bool(name) and (state.get("speaker") or "").lower() == name.lower()
+        continuing = bool(state.get("open")) and is_speaker(state.get("speaker"), ref_id, name)
         if state.get("open") and not continuing:
             await native("Dialogue.close")
             state = await native("Dialogue.state")
@@ -132,7 +142,13 @@ def register(mcp, native, manager):
                 result["approached"] = True
                 if not await snapshot_ready(15):
                     return dumps({**result, "ok": False, "error": "the world was not playable after moving to the NPC"})
-            started = await native("Dialogue.start", refID=ref_id)
+            # Right after a move the NPC can take the activation without opening the menu; try again shortly.
+            for attempt in range(START_ATTEMPTS):
+                if attempt:
+                    await asyncio.sleep(0.5)
+                started = await native("Dialogue.start", refID=ref_id)
+                if started.get("opened"):
+                    break
             if not started.get("opened"):
                 return dumps({**result, "ok": False, "error": "the conversation did not open", "start": started})
             state = await native("Dialogue.waitIdle", timeoutMs=timeout_ms, skip=skip, since=state.get("cursor"))
