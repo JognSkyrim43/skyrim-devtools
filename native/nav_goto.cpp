@@ -2359,9 +2359,9 @@ DEVTOOLS_MODULE(NavGoto)
     }, { .thread = Thread::Main });
 
     Register("Nav.cancel", [](const Json& params) {
-        AllowOnly(params, {});
+        AllowOnly(params, { "id" });
         std::lock_guard lock(Lock());
-        if (!active) {
+        if (!active || Optional(params, "id", active->id) != active->id) {
             return Json{ { "cancelled", false } };
         }
         Finish(*active, "cancelled", "Nav.cancel");

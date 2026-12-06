@@ -3,6 +3,7 @@
 import asyncio
 import re
 import time
+from contextlib import suppress
 
 from .manager import GameError, input_ready
 
@@ -167,3 +168,103 @@ def choose_cast(roles, candidates, overrides, radius=2000):
             reason = "ambiguous" if len(options) > 1 else "busy" if options else "missing"
             problems.append({**role, "reason": reason, "candidates": sorted(actor["refID"] for actor in options)})
     return selected, problems
+
+
+def bed_sleep(native, manager):
+    lock = asyncio.Lock()
+
+    async def sleep(hours, ref=None, timeout_s=90):
+        if not 1 <= hours <= 24 or not 5 <= timeout_s <= 300:
+            raise GameError("hours must be 1 to 24 and timeout_s 5 to 300")
+        ref_id_value = ref_id(ref)
+        if ref is not None and not ref_id_value:
+            raise GameError("ref must be a placed bed's hex reference ID")
+
+        async with lock:
+            session = manager.session_id
+            snapshot = await native("Events.snapshot")
+            if not input_ready(snapshot):
+                raise GameError("sleep_in_bed needs a playable world")
+            epoch = snapshot["loadEpoch"]
+            deadline = time.monotonic() + timeout_s
+            options = {"loadEpoch": epoch, "retry_on_disconnect": False}
+            beds = (await native("Sleep.beds", refID=ref_id_value, **options))["beds"]
+            attempts = []
+
+            async def get_sleep_state():
+                state = await native("Sleep.state", retry_on_disconnect=False)
+                if state["loadEpoch"] != epoch or manager.session_id != session:
+                    raise GameError("The world changed during sleep_in_bed")
+                return state
+
+            for bed in beds:
+                if time.monotonic() >= deadline:
+                    return {"ok": False, "reason": "approach-timeout", "attempts": attempts}
+                target = bed["refID"]
+                attempt = {"refID": target, "name": bed.get("name")}
+                attempts.append(attempt)
+                if not bed["usable"]:
+                    attempt["reason"] = bed["reason"]
+                    continue
+                distance = bed.get("distance")
+                if distance is None or distance > 90:
+                    # Do not activate as part of Nav.goto: the bed may have become occupied.
+                    trip = await native("Nav.goto", goal={"refID": target, "radius": 90}, route="local",
+                                        run=False, onCombat="stop", onDialogue="stop", onMessageBox="stop",
+                                        onMenu="stop",
+                                        timeoutS=min(20 if ref is None else timeout_s, deadline - time.monotonic()), **options)
+                    try:
+                        while True:
+                            nav = await native("Nav.status", retry_on_disconnect=False)
+                            if not nav["active"] or nav["nav"]["id"] != trip["id"] or time.monotonic() >= deadline:
+                                break
+                            await asyncio.sleep(0.15)
+                    finally:
+                        if manager.session_id == session:
+                            with suppress(GameError):
+                                await native("Nav.cancel", id=trip["id"], retry_on_disconnect=False)
+                    last = nav.get("last") or {}
+                    if nav["active"] or last.get("id") != trip["id"] or last.get("state") != "arrived":
+                        attempt["reason"] = last.get("reason") or "bed-not-reached"
+                        if attempt["reason"].startswith("Interrupted by ") or attempt["reason"] == "The player died":
+                            return {"ok": False, "reason": "approach-interrupted", "attempts": attempts}
+                        continue
+
+                if time.monotonic() >= deadline:
+                    return {"ok": False, "reason": "approach-timeout", "attempts": attempts}
+                activated = await native("Sleep.activate", refID=target, **options)
+                if activated.get("reason"):
+                    attempt["reason"] = activated["reason"]
+                    continue
+
+                opening_deadline = min(deadline, time.monotonic() + 2)
+                while True:
+                    menu = await get_sleep_state()
+                    if menu["messageBox"] or menu["open"] or time.monotonic() >= opening_deadline:
+                        break
+                    await asyncio.sleep(0.1)
+                if menu["messageBox"] or (menu["open"] and not menu["sleeping"]):
+                    return {"ok": False, "reason": "sleep-menu-blocked", "attempts": attempts}
+                if not menu["open"]:
+                    attempt["reason"] = "sleep-menu-did-not-open"
+                    continue
+
+                if time.monotonic() >= deadline:
+                    return {"ok": False, "reason": "sleep-menu-timeout", "attempts": attempts}
+                before = await native("Game.time", retry_on_disconnect=False)
+                confirmed = await native("Sleep.confirm", hours=hours, **options)
+                while True:
+                    state = await get_sleep_state()
+                    if not state["open"] and state["wakeSerial"] > confirmed["wakeSerial"]:
+                        wake = await native("Game.time", retry_on_disconnect=False)
+                        return {"ok": not state["interrupted"], "refID": target, "hours": hours,
+                                "reason": "sleep-interrupted" if state["interrupted"] else None,
+                                "wakeTime": wake, "advancedHours": round((wake["daysPassed"] - before["daysPassed"]) * 24, 4),
+                                "attempts": attempts}
+                    if time.monotonic() >= deadline:
+                        return {"ok": False, "reason": "wake-not-observed", "refID": target, "attempts": attempts}
+                    await asyncio.sleep(0.15)
+
+            return {"ok": False, "reason": "no-usable-bed", "attempts": attempts}
+
+    return sleep

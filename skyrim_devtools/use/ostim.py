@@ -494,10 +494,20 @@ def register(mcp, manager, native, console_lock, wait_clock):
 
     @mcp.tool()
     async def osv_story(story: str | None = None, actor: str | None = None, steps: list[str] | None = None,
-                        until_beat: str | None = None, max_steps: int = 40, timeout_s: float = 25) -> str:
+                        until_beat: str | None = None, max_steps: int = 40, timeout_s: float = 25,
+                        choices: list[int | str] | None = None) -> str:
         """Start an OStim VN story or drive an active one. actor is an optional placed hex NPC ref.
-        steps are "next" or "choose <index>" (zero based). until_beat repeats Next, up to max_steps,
-        and stops at choices. Returns beat acknowledgements from OStimVN.log without screenshots."""
+        steps are explicit "next" or "choose <index>" operations. With choices, drive to the end
+        (or until_beat) using the supplied zero-based indexes in order. An empty list drives until
+        the first decision or the end. Without choices, until_beat repeats Next and stops at choices.
+        Automatic driving is bounded by max_steps."""
+        if choices is not None:
+            if steps:
+                raise GameError("choices and explicit steps are separate modes")
+            if len(choices) > 200 or any(not re.fullmatch(r"[0-9]{1,10}", str(index)) or
+                                         int(index) >= 2**31 for index in choices):
+                raise GameError("choices takes up to 200 nonnegative indexes (numbers or strings)")
+            choices = [int(index) for index in choices]
         steps = [step.strip() for step in steps or []]
         if len(steps) > 200 or any(not story_driver.STEP.fullmatch(step) or
                                    step.startswith("choose ") and int(step.split()[1]) >= 2**31 for step in steps):
@@ -534,6 +544,6 @@ def register(mcp, manager, native, console_lock, wait_clock):
                 if not playing.get("value"):
                     return json.dumps({**state, "ok": False, "reason": playing.get("reason", "no-active-story")})
                 state.update(story=playing.get("story") or playing["value"], version=playing["value"])
-            return json.dumps(await story_driver.drive_story(console_result, state, steps, until_beat, max_steps, timeout_s))
+            return json.dumps(await story_driver.drive_story(console_result, state, steps, until_beat, max_steps, timeout_s, choices))
 
     return ostim_wait, read_flags

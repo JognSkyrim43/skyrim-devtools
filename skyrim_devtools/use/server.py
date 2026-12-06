@@ -402,6 +402,15 @@ def build_server(manager, recorder=None, board=None):
         Temporarily raises the timescale, verifies GameDaysPassed, and returns the reached day and hour."""
         return dumps(await wait_clock(hours, until_hour, timescale, timeout_s))
 
+    sleep_at_bed = playtest.bed_sleep(native, manager)
+
+    @mcp.tool()
+    async def sleep_in_bed(hours: int, ref: str | None = None, timeout_s: float = 90) -> str:
+        """Sleep for 1 to 24 hours using a real bed and return the in-game wake time.
+        Uses the nearest available loaded bed in the current cell or a placed hex bed ref.
+        Walks there and waits for the engine to report wake or interrupted sleep."""
+        return dumps(await sleep_at_bed(hours, ref, timeout_s))
+
     @mcp.tool()
     async def quick_state(flags: list[str] | None = None) -> str:
         """Player sex, cell, worldspace and location ancestry IDs, day/hour, console selection, open menus
@@ -857,6 +866,15 @@ def build_server(manager, recorder=None, board=None):
         (lineOfSightChecked:false). force=true skips the reach check. A door starts a load: wait_for
         playable afterwards."""
         return dumps(await native("Ref.activate", refID=ref_id, maxDistance=max_distance, force=True if force else None))
+
+    @mcp.tool()
+    async def quest_call(quest: str, script: str, function: str, args: list | None = None) -> str:
+        """Call an attached Papyrus function on a quest by editor ID or hex form ID.
+        Supply the script class and all arguments, including defaults. Supports JSON integers,
+        numbers, booleans and strings. Returns the scalar value (or null) when Papyrus returns."""
+        form_id = playtest.ref_id(quest)
+        return dumps(await native("Quest.call", formID=form_id, editorID=None if form_id else quest,
+                                  script=script, function=function, args=args, retry_on_disconnect=False))
 
     @mcp.tool()
     async def quest_targets(quest: str | None = None, limit: int | None = None, include_completed: bool = False) -> str:

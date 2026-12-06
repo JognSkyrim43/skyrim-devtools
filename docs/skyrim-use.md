@@ -75,6 +75,11 @@ So: one process for the whole batch, one call per step, structured state over sc
   It advances the engine clock, checks `GameDaysPassed`, and restores the original timescale after the
   wait or cancellation. `osv_setup(hour=...)` uses the same clock. Use `quick_state(flags=[...])`
   to see the reached day, hour, sex, cell, location ancestry, menu state and requested flags.
+- Use `sleep_in_bed(hours=9)` for sleep-dependent quests and counters. It tries loaded beds in the
+  current cell in distance order, skips occupied or unavailable beds, and walks to the first one
+  that opens the sleep menu. Pass `ref="00024B7C"` to navigate to one placed bed. The reply includes the bed
+  reference, the game's wake time, and whether sleep was interrupted. Hours are whole numbers from
+  1 to 24. Rent an inn bed through dialogue before using it.
 - `story_start(story_or_quest="QuestEditorID", move="player")` looks up a quest's first objective
   NPC or its actor aliases, reports the placed ref ID and current location, and moves the player there.
   Omit `move` to inspect only or use `move="npc"` to bring the NPC to the player. If several NPCs match,
@@ -95,14 +100,36 @@ So: one process for the whole batch, one call per step, structured state over sc
   `popup_dismiss(sweep=true)`. The sweep handles tutorials and message boxes with an engine cancel action.
 - Use `papyrus_log(pattern="QuestHelper", limit=20)` for a case-sensitive substring of the log and
   `rpc_methods(pattern="Quest.")` for case-insensitive method discovery. The log defaults to 50 lines.
-- `osv_story` drives a running story with `steps` or `until_beat`. Supply `story` to start it as well.
-  It uses existing OStim VN debug acknowledgements in the configured log. For dialogue, `sweep_popups`
+- `quest_call(quest="GO_Helper", script="GO_HelperScript", function="DumpCollegeBooking", args=[184942613])`
+  calls the instance attached to the active game quest. Use its editor ID or the runtime hex form ID
+  from `quest_find`. The quest record and Papyrus script class are separate inputs. Supply each
+  argument, including defaults, as a JSON integer, number, boolean or string. The call waits up to
+  15 seconds for Papyrus to return its scalar result. Functions that write diagnostics can be checked
+  with `papyrus_log`. A timeout can still leave the function running.
+- The playtest profile reported `cqf` as unrecognized. The documented Bethesda `CQF` command looks
+  for a method among the scripts attached to a quest, which can be qualified with a script name.
+  DevTools uses Skyrim's Papyrus VM directly and requires the script name.
+  [Bethesda Creation Kit command reference](https://starfield.creationkit.bethesda.net/CallQuestFunction)
+- `osv_story(choices=["2", "1"])` drives a running story to the end, taking the given zero-based
+  choice indexes in order. Add `story` to start it first or `until_beat` to stop at a beat.
+  It reports `choicesUsed` and stops at an unplanned or out-of-range choice. Explicit `steps` and
+  plain `until_beat` also work. The tool reads OStim VN debug acknowledgements from the configured log.
+  For dialogue, `sweep_popups`
   or `dialogue_start(sweep_popups=true)` selects Here for the story start prompt, acknowledges supported
   messages and returns each dismissed prompt. An unfamiliar choice stops the sweep.
 - `summary=true` adds counts to console replies, returns matched log counts without log text,
   or returns a compact list of native method names. `rpc_methods` also takes `limit`.
 - Refresh the MCP server to load the new schemas. Install the built DevTools DLL for cast setup and
-  reference lookup, guarded popup selection, atomic console selection, and the full quick-state reply.
+  reference lookup, guarded popup selection, atomic console selection, bed sleep, quest calls, and
+  the full quick-state reply.
+
+For a clean Guild Overhaul deployment, run this with Skyrim closed. The helper builds and deploys
+the committed `HEAD` in a temporary worktree and prints its commit hash. It defaults to the
+`release-1` College profile.
+
+~~~powershell
+powershell -ExecutionPolicy Bypass -File tools/deploy-head.ps1 -Repo <guild-checkout> -CollegeProfile release-1
+~~~
 
 ## Tools
 

@@ -159,3 +159,78 @@ class PlaytestTools(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["beat"], "done")
         self.assertEqual([step["op"] for step in result["trail"]], ["next", "choose 1"])
+
+    async def test_story_routes_choices_from_a_decision_through_end(self):
+        self.socket.results["Console.execute"] = [
+            {"lines": ["OSVCall: playing: 'example' (story 'example')"]},
+            {"lines": ["page: debug: next: ignored (example at 'first', 3 choices: use choose <i>)"]},
+            {"lines": ["page: debug: choose: example 'first' -> 'second', moving",
+                       "page: debug: choose: still moving after 20 s"]},
+            {"lines": ["page: debug: next: ignored (example at 'second', 2 choices: use choose <i>)"]},
+            {"lines": ["page: debug: choose: example 'second' -> 'last'"]},
+            {"lines": ["page: debug: next: the script ended at 'last'"]},
+        ]
+        reply = json.loads(await self.harness.text("osv_story", choices=["2", 1]))
+        self.assertTrue(reply["ok"], reply)
+        self.assertTrue(reply["ended"])
+        self.assertEqual(reply["choicesUsed"], 2)
+        self.assertEqual([step["op"] for step in reply["trail"]], ["next", "choose 2", "next", "choose 1", "next"])
+
+    async def test_story_stops_before_sending_an_out_of_range_choice(self):
+        self.socket.results["Console.execute"] = [
+            {"lines": ["OSVCall: playing: 'example' (story 'example')"]},
+            {"lines": ["page: debug: next: example 'start' -> 'decision' (2 choices)"]},
+        ]
+        reply = json.loads(await self.harness.text("osv_story", choices=[2]))
+        self.assertEqual(reply["reason"], "choice-out-of-range")
+        self.assertEqual(reply["choicesUsed"], 0)
+        self.assertEqual([step["op"] for step in reply["trail"]], ["next"])
+
+    async def test_quest_call_routes_editor_and_hex_ids(self):
+        self.methods("Quest.call")
+        self.socket.results["Quest.call"] = {"value": None}
+        kwargs = {"script": "GO_HelperScript", "function": "DumpCollegeBooking", "args": [184942613]}
+        for quest in ("GO_Helper", "0Xfe012800"):
+            self.assertEqual(json.loads(await self.harness.text("quest_call", quest=quest, **kwargs)), {"value": None})
+        self.assertIn(("Quest.call", {"editorID": "GO_Helper", **kwargs}), self.socket.calls)
+        self.assertIn(("Quest.call", {"formID": "FE012800", **kwargs}), self.socket.calls)
+
+    async def test_bed_sleep_tries_a_second_bed_and_returns_the_reported_wake(self):
+        self.methods("Sleep.beds", "Sleep.activate", "Sleep.state", "Sleep.confirm", "Game.time",
+                     "Nav.goto", "Nav.status", "Nav.cancel")
+        epoch = self.socket.epoch
+        self.socket.results.update({
+            "Sleep.beds": {"beds": [
+                {"refID": "00000100", "distance": 40, "usable": True},
+                {"refID": "00000200", "distance": 150, "usable": True},
+            ]},
+            "Sleep.activate": [{"activated": False, "reason": "bed-occupied"}, {"activated": True}],
+            "Nav.goto": {"id": 17},
+            "Nav.status": {"active": False, "last": {"id": 17, "state": "arrived"}},
+            "Sleep.state": [
+                {"open": True, "sleeping": True, "messageBox": False, "wakeSerial": 7, "loadEpoch": epoch},
+                {"open": False, "wakeSerial": 8, "interrupted": False, "loadEpoch": epoch},
+            ],
+            "Sleep.confirm": {"wakeSerial": 7},
+            "Game.time": [{"hour": 22, "daysPassed": 8.916667}, {"hour": 7, "daysPassed": 9.291667}],
+        })
+        reply = json.loads(await self.harness.text("sleep_in_bed", hours=9))
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(reply["refID"], "00000200")
+        self.assertEqual(reply["attempts"][0]["reason"], "bed-occupied")
+        self.assertEqual(reply["advancedHours"], 9)
+        self.assertEqual(reply["wakeTime"]["hour"], 7)
+        self.assertIn(("Sleep.confirm", {"hours": 9, "loadEpoch": epoch}), self.socket.calls)
+
+    async def test_bed_sleep_never_confirms_the_wait_menu(self):
+        self.methods("Sleep.beds", "Sleep.activate", "Sleep.state", "Sleep.confirm")
+        epoch = self.socket.epoch
+        self.socket.results.update({
+            "Sleep.beds": {"beds": [{"refID": "00024B7C", "distance": 40, "usable": True}]},
+            "Sleep.activate": {"activated": True},
+            "Sleep.state": {"open": True, "sleeping": False, "messageBox": False, "loadEpoch": epoch},
+        })
+        reply = json.loads(await self.harness.text("sleep_in_bed", ref="24b7c", hours=9))
+        self.assertEqual(reply["reason"], "sleep-menu-blocked")
+        self.assertIn(("Sleep.beds", {"refID": "00024B7C", "loadEpoch": epoch}), self.socket.calls)
+        self.assertNotIn("Sleep.confirm", [method for method, _ in self.socket.calls])

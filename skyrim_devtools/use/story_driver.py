@@ -55,12 +55,26 @@ def step_parser(op, version):
     return parse
 
 
-async def drive_story(console_result, result, steps, until_beat, max_steps, timeout_s):
-    for iteration in range(len(steps) + (max_steps if until_beat else 0)):
+async def drive_story(console_result, result, steps, until_beat, max_steps, timeout_s, choices=None):
+    routed_choices = choices is not None
+    picked = 0
+    pending_transition = False
+    if routed_choices:
+        result["choicesUsed"] = 0
+    for iteration in range(len(steps) + (max_steps if until_beat or routed_choices else 0)):
         automatic = iteration >= len(steps)
-        if automatic and result.get("beat") == until_beat:
+        if automatic and until_beat and result.get("beat") == until_beat:
+            if pending_transition:
+                return {**result, "ok": False, "reason": "transition-timeout"}
             break
         op = "next" if automatic else steps[iteration]
+        if automatic and routed_choices and result.get("choices"):
+            if picked == len(choices):
+                return {**result, "ok": False, "reason": "choices-exhausted", "choicesUsed": picked}
+            if choices[picked] >= result["choices"]:
+                return {**result, "ok": False, "reason": "choice-out-of-range", "choicesUsed": picked,
+                        "choice": choices[picked]}
+            op = f"choose {choices[picked]}"
         started = time.monotonic()
         while True:
             parse = step_parser(op.split()[0], result.get("version"))
@@ -74,11 +88,30 @@ async def drive_story(console_result, result, steps, until_beat, max_steps, time
             result["beat"] = reply["beat"]
         if "choices" in reply:
             result["choices"] = reply["choices"]
+        if automatic and routed_choices and op.startswith("choose ") and kind in {
+                "moved", "ended", "transition-timeout"}:
+            picked += 1
+        if routed_choices:
+            result["choicesUsed"] = picked
         if kind == "ended":
             result["ended"] = True
             break
+        # Next reports the available choices when starting at a decision, or when the
+        # prior beat's scene transition outlasted its log acknowledgement.
+        if automatic and routed_choices and op == "next" and kind == "blocked" and reply.get("choices"):
+            pending_transition = False
+            continue
+        if routed_choices and kind == "transition-timeout":
+            result.pop("choices", None)
+            pending_transition = True
+            continue
         if kind != "moved":
             return {**result, "ok": False, "reason": kind or reply.get("reason", "step-failed")}
+        pending_transition = False
+    if pending_transition:
+        return {**result, "ok": False, "reason": "transition-timeout"}
     if until_beat and result.get("beat") != until_beat:
         return {**result, "ok": False, "reason": "beat-not-reached"}
+    if routed_choices and not until_beat and not result.get("ended"):
+        return {**result, "ok": False, "reason": "step-limit"}
     return result
