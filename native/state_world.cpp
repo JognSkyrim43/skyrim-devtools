@@ -116,6 +116,9 @@ DEVTOOLS_MODULE(StateWorld)
             out["owner"] = Json{ { "formID", Hex(owner->GetFormID()) }, { "name", Name(owner->GetName()) } };
         }
         out["loaded"] = ref->Is3DLoaded();
+        if (const auto location = ref->GetCurrentLocation()) {
+            out["location"] = Json{ { "formID", Hex(location->GetFormID()) }, { "name", Name(location->GetName()) } };
+        }
         return out;
     }, { .thread = Thread::Main });
 

@@ -5,6 +5,7 @@
 #include "state_common.h"
 
 #include <algorithm>
+#include <set>
 
 namespace
 {
@@ -99,6 +100,66 @@ namespace
         out["objectives"] = Objectives(quest, all);
         return out;
     }
+    Json StartActors(RE::TESQuest* quest, const std::string& aliasName)
+    {
+        struct Candidate
+        {
+            RE::NiPointer<RE::TESObjectREFR> ref;
+            std::uint32_t alias;
+            std::string name;
+        };
+        std::vector<Candidate> candidates;
+        for (const auto base : quest->aliases) {
+            if (!base || base->GetVMTypeID() != RE::BGSRefAlias::VMTYPEID) {
+                continue;
+            }
+            const auto alias = static_cast<const RE::BGSRefAlias*>(base);
+            const auto name = alias->aliasName.c_str();
+            if (!aliasName.empty() && (!name || aliasName != name)) {
+                continue;
+            }
+            RE::NiPointer<RE::TESObjectREFR> ref(alias->GetReference());
+            if (!ref && alias->fillType.all(RE::BGSBaseAlias::FILL_TYPE::kForced)) {
+                ref = alias->fillData.forced.forcedRef.get();
+            }
+            if (ref && ref->As<RE::Actor>() && !ref->IsPlayerRef() && !ref->IsDeleted()) {
+                candidates.push_back({ std::move(ref), alias->aliasID, name ? name : "" });
+            }
+        }
+
+        const RE::BGSQuestObjective* first = nullptr;
+        if (aliasName.empty()) {
+            for (const auto objective : quest->objectives) {
+                if (objective && (!first || objective->index < first->index)) {
+                    first = objective;
+                }
+            }
+        }
+        const auto onFirstObjective = [&](const Candidate& candidate) {
+            for (std::uint32_t i = 0; first && i < first->numTargets; ++i) {
+                if (const auto target = first->targets[i]; target && target->alias == candidate.alias) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const bool useObjective = std::ranges::any_of(candidates, onFirstObjective);
+        std::set<RE::FormID> seen;
+        auto actors = Json::array();
+        for (const auto& candidate : candidates) {
+            if ((!useObjective || onFirstObjective(candidate)) && seen.insert(candidate.ref->GetFormID()).second) {
+                actors.push_back({ { "refID", Hex(candidate.ref->GetFormID()) },
+                    { "name", Name(candidate.ref->GetDisplayFullName()) }, { "alias", candidate.name } });
+            }
+        }
+        Json out{ { "quest", Name(quest->GetFormEditorID()) }, { "candidates", std::move(actors) },
+            { "source", useObjective ? "first-objective" : aliasName.empty() ? "quest-aliases" : "named-alias" } };
+        if (useObjective) {
+            out["objective"] = first->index;
+        }
+        return out;
+    }
+
 }
 
 DEVTOOLS_MODULE(StateQuest)
@@ -111,6 +172,15 @@ DEVTOOLS_MODULE(StateQuest)
         }
         auto out = DescribeQuest(quest, Optional<bool>(params, "allObjectives", false));
         return out;
+    }, { .thread = Thread::Main, .timeout = std::chrono::seconds(15) });
+
+    Register("Quest.startActors", [](const Json& params) {
+        AllowOnly(params, { "formID", "editorID", "alias" });
+        const auto quest = RequireForm(params)->As<RE::TESQuest>();
+        if (!quest) {
+            throw RpcError(code::invalidParams, "That form is not a quest");
+        }
+        return StartActors(quest, Optional<std::string>(params, "alias", ""));
     }, { .thread = Thread::Main, .timeout = std::chrono::seconds(15) });
 
     Register("Quest.active", [](const Json& params) {

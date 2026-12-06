@@ -224,7 +224,7 @@ async def reply_after_select(native, picked, skip, timeout_ms=None, start_timeou
     return await native("Dialogue.waitIdle", timeoutMs=timeout_ms, skip=skip, since=cursor)
 
 
-def register(mcp, native, manager):
+def register(mcp, native, manager, dismiss_popup_sweep):
     async def snapshot_ready(timeout):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -238,23 +238,31 @@ def register(mcp, native, manager):
 
     @mcp.tool()
     async def talk_to(npc: str, topics: list[str] | None = None, approach: bool = True, skip: bool = True,
-                      close: bool = False, timeout_ms: int | None = None) -> str:
+                      close: bool = False, timeout_ms: int | None = None, dismiss_popups: bool = False) -> str:
         """Open a conversation with an NPC and pick topics in one call. `npc` is part of a loaded actor's name
         (exact names win, then the nearest partial match within 6000 units) or a hex reference id. approach=true
         moves the player next to an NPC farther than 400 units first. `topics` are topic texts to pick in order
         (case-insensitive; an exact text wins over a partial one). skip=true captures each line and skips its
         audio. Returns ok, the NPC, each step's spoken lines, the final status and the topics on screen. A missing
         topic stops the walk with ok=false and the topics that were offered. A conversation already open with this
-        NPC is continued; one with someone else is closed first. close=true leaves the conversation at the end."""
+        NPC is continued; one with someone else is closed first. close=true leaves the conversation at the end.
+        dismiss_popups=true first clears supported tutorials and message boxes that offer a cancel action."""
+        popups = {}
+        if dismiss_popups:
+            sweep = await dismiss_popup_sweep()
+            popups["popups"] = sweep
+            if not sweep["ok"]:
+                return dumps({"ok": False, "error": "a popup is blocking dialogue", **popups})
         nearby = await native("World.nearby", radius=SEARCH_RADIUS, types=["actor"], limit=200)
         refs = nearby.get("refs", nearby if isinstance(nearby, list) else [])
         target = pick_actor(refs, npc)
         if not target:
             names = sorted({r.get("name") for r in refs if r.get("name") and not r.get("dead")})[:40]
             return dumps({"ok": False, "error": f"no loaded actor named {npc!r} within {SEARCH_RADIUS} units",
-                          "nearbyActors": names})
+                          "nearbyActors": names, **popups})
         ref_id, name = target["refID"], target.get("name")
-        result = {"ok": True, "npc": {"refID": ref_id, "name": name, "distance": target.get("distance")}, "steps": []}
+        result = {"ok": True, "npc": {"refID": ref_id, "name": name, "distance": target.get("distance")},
+                  "steps": [], **popups}
 
         state = await native("Dialogue.state")
         continuing = bool(state.get("open")) and is_speaker(state.get("speaker"), ref_id, name)

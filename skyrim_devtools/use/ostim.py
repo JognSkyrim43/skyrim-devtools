@@ -138,13 +138,18 @@ class SceneLog:
 def register(mcp, manager):
     calls = asyncio.Lock()
 
-    async def console_result(command, operation, parse, timeout_s):
+    async def console_result(command, operation, parse, timeout_s, nearby=False):
         log = getattr(manager.host, "ostim_log_path", None) or manager.config.get("ostimLog")
         async with calls:
             path = Path(log) if log else None
             before = path.stat() if path and path.is_file() else None
             offset = before.st_size if before else 0
-            result = await manager.call("Console.execute", command=command, target="none", retry_on_disconnect=False)
+            if nearby:
+                if manager.methods and not manager.has_method("Console.executeWithoutSelection"):
+                    raise GameError("nearby cast requires the updated DevTools DLL; cast=selected uses the current selection")
+                result = await manager.call("Console.executeWithoutSelection", command=command, retry_on_disconnect=False)
+            else:
+                result = await manager.call("Console.execute", command=command, target="none", retry_on_disconnect=False)
             for line in result.get("lines", []):
                 if (parsed := parse(line.strip())) is not None:
                     return json.dumps(parsed)
@@ -174,10 +179,12 @@ def register(mcp, manager):
 
     @mcp.tool()
     async def osv_call(operation: str, key: str | None = None, value: int | None = None,
-                       timeout_s: float = 5) -> str:
+                       timeout_s: float = 5, cast: str | None = None) -> str:
         """Call OStim VN and return its structured result. Operations are flag, check, start, choice,
-        playing and version. check/start use OStim VN's current console selection rules. key is a story
-        or flag ID; value sets a signed flag. Asynchronous Papyrus replies come from the OStim VN log."""
+        playing and version. check/start default to cast=nearby, temporarily neutralizing any selected
+        console partner so OStim VN can discover the full nearby cast. cast=selected uses the current
+        console selection. key is a story or flag ID; value sets a signed flag. Asynchronous Papyrus
+        replies come from the OStim VN log."""
         if operation not in {"flag", "check", "start", "choice", "playing", "version"}:
             raise GameError("operation must be flag, check, start, choice, playing or version")
         if (operation == "playing" and key is not None or
@@ -185,14 +192,20 @@ def register(mcp, manager):
             raise GameError("supply a story or flag ID for this operation; playing takes no key")
         if value is not None and (operation != "flag" or not -(2**31) <= value < 2**31):
             raise GameError("value is a signed 32-bit integer for the flag operation")
+        if cast is not None and (operation not in {"check", "start"} or cast not in {"nearby", "selected"}):
+            raise GameError("cast is nearby or selected, and applies to check/start")
+        nearby = operation in {"check", "start"} and cast != "selected"
         pattern = call_pattern(operation, key)
 
         def parse(line):
             if match := pattern.search(line):
-                return call_result(operation, key, match)
+                result = call_result(operation, key, match)
+                if operation in {"check", "start"}:
+                    result["cast"] = "nearby" if nearby else "selected"
+                return result
 
         command = " ".join(str(part) for part in ("OSVCall", operation, key, value) if part is not None)
-        return await console_result(command, operation, parse, timeout_s)
+        return await console_result(command, operation, parse, timeout_s, nearby=nearby)
 
     async def vn_command(operation, timeout_s, arg=None):
         ticket = uuid4().hex

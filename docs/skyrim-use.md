@@ -54,11 +54,42 @@ So: one process for the whole batch, one call per step, structured state over sc
 4. Quests: `quest_check(quest="MQ101", set_stage=20, stage=20, objectives=[{"text": "Talk", "state": "shown"}])`
    sets the stage, waits until the quest matches and returns ok with the failures left. Without
    expectations it is a quest snapshot; `quest_active` is the journal (every quest with a shown objective).
-5. Batch console setup and queries with `console_batch` (up to 32 commands; `@player`, `@selected` or `@none`
-   overrides the target per line). Skyrim prints command errors as ordinary output, so read each result.
+5. Batch console setup and queries with `console_batch` (up to 32 commands). Prefix a command with
+   `@player`, `@selected`, `@none` or a hex reference ID, for example `@0001C19F moveto player`. Travel
+   replies keep the last four lines by default. Use `verbose=true` for the full transcript. Skyrim prints
+   command errors as ordinary output, so read each result.
    After an RPC failure `failedIndex` and `results` show where it stopped; a connection loss can leave the
    failed command's outcome unknown.
 6. Take a screenshot only when the assertion is visual or a step failed and the state does not explain why.
+
+## Story playtests
+
+- Load the tool schemas together before the first case. Use `osv_call(operation="start", key="story-id")`
+  for a direct OStim VN start. The default `cast="nearby"` temporarily neutralizes the global console
+  selection while the command runs, then restores it. It requires the updated DevTools DLL.
+  `cast="selected"` uses the ordinary OStim VN console behavior for a selected partner.
+  Direct start tests the story. To test the quest trigger, use dialogue or the authored entry point.
+- `story_start(story_or_quest="QuestEditorID", move="player")` looks up a quest's first objective
+  NPC or its actor aliases, reports the placed ref ID and current location, and moves the player there.
+  Omit `move` to inspect only or use `move="npc"` to bring the NPC to the player. If several NPCs match,
+  pass `alias="QuestAliasName"` to select one.
+- Configure the entry NPC for standalone story IDs in the local skyrim-use JSON config. Use a quest
+  alias for a load-order-independent lookup, or use the NPC's placed runtime reference for the test profile.
+
+  ~~~json
+  {
+    "storyStarts": {
+      "example-story": { "quest": "ExampleQuest", "alias": "StartNPC" },
+      "another-story": { "refID": "0001C19F" }
+    }
+  }
+  ~~~
+
+- When a popup is blocking dialogue, use `talk_to(npc="Faralda", dismiss_popups=true)` or
+  `popup_dismiss(sweep=true)`. The sweep handles tutorials and message boxes with an engine cancel action.
+- Use `papyrus_log(pattern="QuestHelper", limit=20)` for a case-sensitive substring of the log and
+  `rpc_methods(pattern="Quest.")` for case-insensitive method discovery. The log defaults to 50 lines.
+- Local adapters that expose `osv_story` can drive a running story with `steps` or `until_beat`.
 
 ## Tools
 
@@ -66,7 +97,7 @@ So: one process for the whole batch, one call per step, structured state over sc
 | --- | --- |
 | Lifecycle | `game_start {headless=true, save?, setup?}`, `game_stop`, `game_status`, `game_focus {timeout_s=2}` (brings the window forward from the MCP process, see [Focus and hangs](setup.md#focus-and-hangs)), `game_hang_dump` (thread dump + SKSE log copy while the game still runs), `game_save {name, keep=true}` (the host wipes its Saves folder on every launch; `game_save` also copies the file to the fixtures folder so `game_start {save: name}` finds it later) |
 | Observe | `snapshot`, `list_menus {open_only}`, `events_list`, `events_subscribe`, `events_drain {types?, limit}`, `wait_for` |
-| Act | `open_menu`, `close_menu`, `console {command, target}`, `console_batch {commands, target}`, `press_key`, `press_control`, `mouse`, `release_all_input`, `look {yaw_deg, pitch_deg}` |
+| Act | `open_menu`, `close_menu`, `console {command, target, verbose}`, `console_batch {commands, target, verbose}`, `press_key`, `press_control`, `mouse`, `release_all_input`, `look {yaw_deg, pitch_deg}` |
 | Saves and world | `list_saves`, `load_save {name, wait, setup?}`, `reload {wait, setup?}`, `center_on_cell` |
 | Flows | `talk_to {npc, topics?, approach=true, skip=true, close=false}`, `quest_check {quest, set_stage?, stage?, min_stage?, status?, objectives?, timeout_s=5}` |
 | State (newer plugin builds) | `player_state`, `player_inventory`, `world_nearby`, `world_crosshair`, `quest_get`, `quest_find`, `quest_active`, `quest_targets {quest}`, `activate`, `message_box`, `message_box_select`, `dialogue_state`, `dialogue_select`, `dialogue_wait`, `dialogue_advance`, `dialogue_close`, `ui_list_items`, `ui_select_item`, `ui_dump`, `ui_get`, `ui_set`, `ui_invoke`, `ui_list`, `dialogue_start`, `screenshot` (image), `perf_frame_stats`, `perf_hitches`, `perf_check`, `profile_start`, `profile_stop`, `profile_status`, `profile_watch`, `profile_hitches`, `papyrus_log` |
@@ -76,7 +107,7 @@ So: one process for the whole batch, one call per step, structured state over sc
 | Navigate | `nav_nearby {radius, kind}`, `nav_places {contains}`, `nav_goto {goal, mode=input\|ai, timeout_s, on_combat, on_dialogue, on_message_box, on_menu, invulnerable, via, route, activate}`, `nav_plan {ref_id \| x, y, z, route}`, `nav_status`, `nav_wait {timeout_s}`, `nav_cancel` |
 | Record | `record_start {hz, fields, name}`, `record_stop`, `record_fetch {name, dest_dir?, plot}`, `trajectory_plot {file, color_by, route}`, `record_replay_camera {name, speed}` |
 | Alerts | `agent_alerts {history, limit, dismiss, dismiss_seconds, configure}` (every other reply also carries the active alerts, see Alerts) |
-| Generic | `rpc_methods`, `rpc_call {method, params}` |
+| Generic | `rpc_methods {pattern}`, `rpc_call {method, params}` |
 
 `game_start` and `game_status` report `plugin` {buildId, missingMethods, stale} and, when the plugin DLL on the host is older than this client, a top-level `warning`; redeploy with `tools/pc-build --deploy` rather than debugging tools that silently do nothing.
 

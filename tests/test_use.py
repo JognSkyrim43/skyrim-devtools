@@ -266,6 +266,82 @@ class UseTests(unittest.TestCase):
             await h.text("game_stop")
         run(scenario())
 
+    def test_console_travel_output_is_compact_even_in_mixed_batch(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start", save="Fixture")
+            socket = h.sockets[0]
+            lines = [f"condition {i}" for i in range(20)]
+            socket.results["Console.execute"] = {"lines": lines}
+            payload = json.loads(await h.text("console_batch",
+                commands=["COC Midden", "@0001C19F moveto player", "getstage Quest"]))
+            travel, move, query = payload["results"]
+            self.assertEqual(travel["lines"], lines[-4:])
+            self.assertEqual(travel["omittedLines"], 16)
+            self.assertEqual((move["target"], move["omittedLines"]), ("0001C19F", 16))
+            self.assertEqual(query["lines"], lines)
+            verbose = json.loads(await h.text("console_batch", commands=["coc Midden"], verbose=True))
+            self.assertEqual(verbose["results"][0]["lines"], lines)
+            self.assertIn("16 earlier console lines omitted", await h.text("console", command="player.moveto 14"))
+            await h.manager.stop()
+        run(scenario())
+
+    def test_diagnostics_filters_use_advertised_parameter_names(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start")
+            socket = h.sockets[0]
+            socket.results["Papyrus.log"] = {"lines": [{"seq": 9, "text": "Quest ready"}], "lastSeq": 10}
+            methods = json.loads(await h.text("rpc_methods", pattern="dIalOgUe."))
+            self.assertEqual([m["name"] for m in methods], sorted(m for m in METHODS if m.startswith("Dialogue.")))
+            self.assertEqual(json.loads(await h.text("rpc_methods", pattern="noSuchMethod")), [])
+            h.manager.methods["Papyrus.log"] = {"name": "Papyrus.log"}
+            result = json.loads(await h.text("papyrus_log", pattern="Quest", limit=1, since=8, level="warning"))
+            self.assertEqual(result["lastSeq"], 10)
+            self.assertEqual(socket.calls[-1], ("Papyrus.log",
+                {"contains": "Quest", "limit": 1, "since": 8, "level": "warning"}))
+            await h.text("papyrus_log", contains="ready")
+            self.assertEqual(socket.calls[-1], ("Papyrus.log", {"contains": "ready", "limit": 50}))
+            with self.assertRaisesRegex(Exception, "must agree"):
+                await h.text("papyrus_log", pattern="first", contains="other")
+            await h.manager.stop()
+        run(scenario())
+
+    def test_story_start_looks_up_quest_and_moves_only_a_unique_or_configured_npc(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start", save="Fixture")
+            socket = h.sockets[0]
+            h.manager.methods.update({method: {} for method in ("Quest.startActors", "Ref.get", "Actor.moveTo",
+                                                                "Dialogue.ready")})
+            cell = {"formID": "00012345", "name": "The counter"}
+            npc = {"refID": "0001C19F", "type": "actor", "name": "Faralda", "pos": [0, 0, 0], "cell": cell}
+            candidate = {"refID": npc["refID"], "alias": "Teacher"}
+            socket.results["Quest.startActors"] = {"quest": "TestQuest", "source": "first-objective",
+                                                  "objective": 10, "candidates": [candidate]}
+            socket.results["Ref.get"] = npc
+            socket.results["Player.state"] = {"cell": cell, "pos": [0, 0, 0]}
+            result = json.loads(await h.text("story_start", story_or_quest="TestQuest", move="player"))
+            self.assertTrue(result["arrival"]["arrived"])
+            self.assertEqual(result["npc"]["cell"], cell)
+            self.assertIn(("Quest.startActors", {"editorID": "TestQuest"}), socket.calls)
+            self.assertIn(("Player.teleport", {"refID": npc["refID"]}), socket.calls)
+
+            socket.results["Quest.startActors"]["candidates"].append({"refID": "0001C1AA", "alias": "Student"})
+            ambiguous = json.loads(await h.text("story_start", story_or_quest="TestQuest", move="npc"))
+            self.assertEqual(ambiguous["reason"], "ambiguous-start")
+            self.assertNotIn("Actor.moveTo", [method for method, _ in socket.calls])
+
+            h.manager.config["storyStarts"] = {"configured": {"refID": npc["refID"]}}
+            socket.results["Actor.moveTo"] = {"cell": cell, "pos": [0, 0, 0]}
+            socket.results["Dialogue.ready"] = {"refId": npc["refID"], "ready": True}
+            relocated = json.loads(await h.text("story_start", story_or_quest="configured", move="npc", timeout_s=0))
+            self.assertTrue(relocated["arrival"]["arrived"])
+            self.assertEqual(relocated["source"], "storyStarts")
+            self.assertIn(("Actor.moveTo", {"refID": npc["refID"], "destinationID": "00000014"}), socket.calls)
+            await h.manager.stop()
+        run(scenario())
+
     def test_launch_plan_and_override_opt_out_reach_host(self):
         async def scenario():
             h = Harness()
@@ -898,6 +974,46 @@ class UseTests(unittest.TestCase):
             self.assertTrue(result["ok"])
             self.assertIn(("UI.closeMenu", {"name": "Tutorial Menu", "wait": True}), socket.calls)
             self.assertNotIn("UI.messageBoxDismiss", [name for name, _ in socket.calls])
+            await h.manager.stop()
+        run(scenario())
+
+    def test_osv_call_starts_with_nearby_cast_unless_selection_is_requested(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start")
+            socket = h.sockets[0]
+            with self.assertRaisesRegex(Exception, "updated DevTools DLL"):
+                await h.text("osv_call", operation="start", key="demo")
+            h.manager.methods["Console.executeWithoutSelection"] = {}
+            socket.results["Console.executeWithoutSelection"] = {"lines": ["OSVCall: StartScriptNearby(demo) = 2"]}
+            socket.results["Console.execute"] = {"lines": ["OSVCall: StartScriptWith(demo) = 3"]}
+            nearby = json.loads(await h.text("osv_call", operation="start", key="demo"))
+            selected = json.loads(await h.text("osv_call", operation="start", key="demo", cast="selected"))
+            self.assertEqual((nearby["value"], nearby["cast"]), (2, "nearby"))
+            self.assertEqual((selected["value"], selected["cast"]), (3, "selected"))
+            self.assertEqual(socket.calls[-2:], [
+                ("Console.executeWithoutSelection", {"command": "OSVCall start demo"}),
+                ("Console.execute", {"command": "OSVCall start demo", "target": "none"})])
+            await h.manager.stop()
+        run(scenario())
+
+    def test_talk_to_popup_sweep_stops_at_a_box_without_cancel(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start", save="Fixture")
+            socket = self.flows_harness(h)
+            h.manager.methods.update({method: {} for method in ("UI.messageBox", "UI.messageBoxDismiss")})
+            first_box = {"open": True, "text": "First"}
+            second_box = {"open": True, "text": "Second"}
+            socket.results["UI.messageBox"] = [first_box, second_box]
+            socket.results["UI.listMenus"] = [[{"name": "MessageBoxMenu", "open": True}]]
+            socket.results["UI.messageBoxDismiss"] = [
+                {"dismissed": True}, {"dismissed": False, "reason": "no-cancel-action", "box": second_box}]
+            result = json.loads(await h.text("talk_to", npc="Faralda", dismiss_popups=True))
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["popups"]["dismissed"], ["MessageBoxMenu"])
+            self.assertEqual(result["popups"]["blockedBy"]["box"], second_box)
+            self.assertNotIn("Dialogue.start", [method for method, _ in socket.calls])
             await h.manager.stop()
         run(scenario())
 

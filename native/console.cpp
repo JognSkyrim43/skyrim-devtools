@@ -139,6 +139,38 @@ DEVTOOLS_MODULE(Console)
         const auto command = Require<std::string>(params, "command");
         return Json{ { "command", command }, { "lines", console::Run(command, target) } };
     }, { .thread = Thread::Main, .timeout = 15s });
+    Register("Console.executeWithoutSelection", [](const Json& params) {
+        AllowOnly(params, { "command" });
+        const auto command = Require<std::string>(params, "command");
+        const auto selected = RE::Console::GetSelectedRef();
+        // Commands such as OSVCall read the console's global selection themselves. Run this whole
+        // sequence on the main thread. The player is OSVCall's sentinel for nearby cast discovery.
+        if (!selected || selected->IsPlayerRef()) {
+            return Json{ { "command", command }, { "lines", console::Run(command, nullptr) } };
+        }
+        const auto previous = selected->GetFormID();
+        (void)console::Run("prid 14", nullptr);
+        const auto neutral = RE::Console::GetSelectedRef();
+        if (neutral && !neutral->IsPlayerRef()) {
+            throw RpcError(code::consoleUnavailable, "Could not neutralize the console selection");
+        }
+        const auto restore = [&]() {
+            (void)console::Run("prid " + view::Hex(previous), nullptr);
+            const auto current = RE::Console::GetSelectedRef();
+            if (!current || current->GetFormID() != previous) {
+                throw RpcError(code::consoleUnavailable, "Could not restore the console selection");
+            }
+        };
+        std::vector<std::string> lines;
+        try {
+            lines = console::Run(command, nullptr);
+        } catch (...) {
+            restore();
+            throw;
+        }
+        restore();
+        return Json{ { "command", command }, { "lines", std::move(lines) } };
+    }, { .thread = Thread::Main, .timeout = 15s });
     Register("Console.history", [](const Json& params) {
         AllowOnly(params, { "since" });
         const auto since = Optional<std::uint64_t>(params, "since", 0);
