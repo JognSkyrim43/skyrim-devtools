@@ -1,4 +1,4 @@
-﻿import json
+import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -81,10 +81,14 @@ class VanillaRouteTests(unittest.IsolatedAsyncioTestCase):
         for quest, start, target, expected in [
             ("MG02", 10, "done", [20, 25, 30, 40, 50, 60, 70, 200]),
             ("MG03", 20, 60, [30, 60]),
+            ("MG04", 10, "done", [15, 20, 30, 40, 50, 200]),
+            ("MG05", 20, "done", [25, 30, 40, 50, 200]),
         ]:
             with self.subTest(quest=quest):
                 observed = start
                 item_stages = []
+                encounter = []
+                forced = []
                 async def native(method, **kw):
                     nonlocal observed
                     if method == "Events.snapshot":
@@ -98,7 +102,21 @@ class VanillaRouteTests(unittest.IsolatedAsyncioTestCase):
                     if method == "Vanilla.routeCollect":
                         item_stages.append(observed)
                         return {"items": []}
+                    if method == "Ref.get":
+                        self.assertEqual(kw["refID"], vanilla.CONTAINMENT_TOWN_ANCHOR)
+                        return {"cell": {"formID": "00001F2F"}, "pos": [1, 2, 3]}
+                    if method == "Player.teleport":
+                        self.assertEqual(kw["refID"], vanilla.CONTAINMENT_TOWN_ANCHOR)
+                        encounter.append("arrive")
+                        return {}
+                    if method == "Vanilla.resolveContainment":
+                        self.assertEqual(observed, 40)
+                        self.assertEqual(encounter, ["arrive"])
+                        encounter.append("resolve")
+                        observed = 50
+                        return {"creatures": 10}
                     if method == "Vanilla.routeStage":
+                        forced.append(kw["stage"])
                         self.assertEqual(kw["expectedStage"], observed)
                         self.assertFalse(kw["retry_on_disconnect"])
                         observed = kw["stage"]
@@ -113,9 +131,25 @@ class VanillaRouteTests(unittest.IsolatedAsyncioTestCase):
                     evidence = [json.loads(line) for line in player.transcript.read_text(encoding="utf-8").splitlines()]
                 self.assertTrue(result["ok"])
                 self.assertEqual(result["stages"], expected)
-                self.assertEqual(item_stages, [30])
+                self.assertEqual(item_stages, [30] if quest in {"MG02", "MG03"} else [])
+                if quest == "MG05":
+                    self.assertNotIn(50, forced)
+                    self.assertEqual(encounter, ["arrive", "resolve"])
+                    self.assertEqual(result["encounter"]["creatures"], 10)
                 self.assertEqual(evidence[1]["data"]["planned"], expected)
                 self.assertEqual([e["data"]["to"] for e in evidence if e["type"] == "vanilla-stage"], expected)
+
+    async def test_containment_stalls_if_vanilla_never_credits_deaths(self):
+        native = AsyncMock(side_effect=[
+            {"cell": {"formID": "00001F2F"}, "pos": [1, 2, 3]}, {}, {"creatures": 10}
+        ])
+        state = AsyncMock(return_value={"stage": 40})
+        with patch.object(vanilla.flows, "wait_for_arrival", new_callable=AsyncMock) as arrival, \
+                patch.object(vanilla.time, "monotonic", side_effect=[0, 21]):
+            arrival.return_value = {"ok": True}
+            result = await vanilla.resolve_containment(native, None, state, {"quest": "MG05"})
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "containment-objective-not-completed")
 
     async def test_custom_quest_cannot_reach_game(self):
         native = AsyncMock()
