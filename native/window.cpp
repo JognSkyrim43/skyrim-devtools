@@ -18,17 +18,14 @@ namespace
     std::mutex placementMutex;
     std::optional<RECT> original;
 
+    // Read-only on purpose. The plugin never activates the game window: SetForegroundWindow on the frame thread runs
+    // the activation messages inside the frame, and the game hung within a second of it in two playtests. The MCP
+    // server brings the window forward from its own process (skyrim_devtools/use/focus.py) and this reports the result.
     Json Focus()
     {
         const auto window = MainWindow();
         if (!window) {
             throw RpcError(code::notReady, "The game window does not exist yet");
-        }
-        if (!GetConfig().headless && GetForegroundWindow() != window) {
-            if (IsIconic(window)) {
-                ShowWindowAsync(window, SW_RESTORE);
-            }
-            SetForegroundWindow(window);
         }
         const auto owner = GetForegroundWindow();
         DWORD pid = 0;
@@ -39,7 +36,18 @@ namespace
         WideCharToMultiByte(CP_UTF8, 0, title, -1, utf8, sizeof(utf8), nullptr, nullptr);
         return { { "ok", owner == window }, { "foreground", GameIsForeground() },
             { "foregroundPid", pid }, { "foregroundTitle", utf8 },
-            { "gamePid", GetCurrentProcessId() }, { "headless", GetConfig().headless } };
+            { "gamePid", GetCurrentProcessId() }, { "headless", GetConfig().headless }, { "activated", false } };
+    }
+
+    // Hand the foreground to the desktop from a short-lived worker thread, never from the UI task or any other
+    // thread that runs inside the frame.
+    void ReleaseForeground()
+    {
+        std::thread([] {
+            if (GameIsForeground()) {
+                SetForegroundWindow(GetShellWindow());
+            }
+        }).detach();
     }
 
     Json Place(const std::string& mode)
@@ -72,9 +80,7 @@ namespace
                 throw RpcError(code::invalidParams, "mode is offscreen, hide, minimize or restore");
             }
             // Hand the foreground back to the desktop so nothing depends on the game holding it.
-            if (GameIsForeground()) {
-                SetForegroundWindow(GetShellWindow());
-            }
+            ReleaseForeground();
         }
         GetWindowRect(window, &rect);
         return { { "mode", mode }, { "left", rect.left }, { "top", rect.top }, { "width", rect.right - rect.left },

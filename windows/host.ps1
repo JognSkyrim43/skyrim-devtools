@@ -457,6 +457,15 @@ function Save-Evidence($Run, $Phase, $Reason, $ExitCode, $Started, $Hung) {
     Save-Tail (Join-Path $profile 'SKSE\skse64.log') (Join-Path $evidence 'skse64-tail.log') 200
     Save-Tail (Join-Path $Run 'rpc.jsonl') (Join-Path $evidence 'rpc-tail.jsonl') 100
     Save-Tail (Join-Path $Run 'devtools.log') (Join-Path $evidence 'plugin-tail.log') 200
+    # Plugin logs (Magelight, mod logs, CrashLogger thread dumps) are overwritten by the next launch: keep them whole.
+    $skse = Join-Path $profile 'SKSE'
+    if (Test-Path -LiteralPath $skse) {
+        $keep = Join-Path $evidence 'skse'
+        New-Item -ItemType Directory -Path $keep -Force | Out-Null
+        Get-ChildItem -LiteralPath $skse -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension -ne '.dmp' -and $_.Length -le 200MB } |
+            ForEach-Object { try { Copy-Item -LiteralPath $_.FullName -Destination $keep -ErrorAction Stop } catch { } }
+    }
     $summary = @{
         phase = $Phase; reason = $Reason; exitCode = $ExitCode; hung = $Hung
         exitCodeHex = if ($null -ne $ExitCode) { '0x{0:X8}' -f [uint32] ([BitConverter]::ToUInt32([BitConverter]::GetBytes([int] $ExitCode), 0)) } else { $null }
@@ -635,6 +644,9 @@ function Run-Game {
             if ((Test-Path -LiteralPath $stop) -or [DateTime]::UtcNow -ge $deadline) {
                 $reason = if (Test-Path -LiteralPath $stop) { 'requested' } else { 'watchdog' }
                 $grace = Read-Grace $stop
+                $game.Refresh()
+                # before the close request and the kill: the dump is the only record of who holds the lock
+                if (!$game.HasExited -and !$game.Responding) { try { Send-ThreadDump } catch { } }
                 if ($game.CloseMainWindow() -and $game.WaitForExit($grace * 1000)) { $stopPath = 'graceful'; break }
                 $game.Refresh()
                 if (!$game.HasExited -and !$game.Responding) { $hung = $true }
@@ -755,26 +767,69 @@ function Capture-Paths($SessionId) {
 
 function Restore-GameFocus {
     # Starting the capture task briefly takes the foreground, and an unfocused windowed game stops answering.
+    # Runs in this host process, never in the game. No key is injected: the foreground lock is passed by attaching
+    # this thread's input queue to the current foreground thread for the one call (a synthetic Alt press would also
+    # be a press of whatever the mod under test binds to Alt).
     Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class SkyrimDevToolsFocus
 {
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
-    [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr window, int command);
-    [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
-    public static void Focus(IntPtr window)
+    [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool IsHungAppWindow(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool ShowWindowAsync(IntPtr window, int command);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, IntPtr processId);
+    [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint from, uint to, bool attach);
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+    public static bool Focus(IntPtr window)
     {
-        // a synthetic Alt press lets a background process take the foreground
-        keybd_event(0x12, 0, 0, UIntPtr.Zero);
-        ShowWindow(window, 9);
-        SetForegroundWindow(window);
-        keybd_event(0x12, 0, 2, UIntPtr.Zero);
+        if (IsHungAppWindow(window)) return false;
+        if (IsIconic(window)) ShowWindowAsync(window, 9);
+        uint mine = GetCurrentThreadId();
+        uint theirs = GetWindowThreadProcessId(GetForegroundWindow(), IntPtr.Zero);
+        bool attached = theirs != 0 && theirs != mine && AttachThreadInput(mine, theirs, true);
+        try { SetForegroundWindow(window); BringWindowToTop(window); }
+        finally { if (attached) AttachThreadInput(mine, theirs, false); }
+        return GetForegroundWindow() == window;
     }
 }
 '@ -ErrorAction SilentlyContinue
     $game = Get-Process SkyrimSE -ErrorAction SilentlyContinue | Where-Object MainWindowHandle -NE 0 | Select-Object -First 1
-    if ($game) { [SkyrimDevToolsFocus]::Focus($game.MainWindowHandle) }
+    if ($game) { $null = [SkyrimDevToolsFocus]::Focus($game.MainWindowHandle) }
+}
+
+function Send-ThreadDump {
+    # A game that stopped answering cannot say what it waits for. CrashLogger writes a dump of every thread when its
+    # hotkey (Thread Dump Hotkey in CrashLogger.ini, Ctrl+Shift+F12 = 17, 16, 123) is down; its monitor thread polls
+    # GetAsyncKeyState, so this works whichever window has the focus. Waits for threaddump-*.log in the SKSE folder.
+    $folder = Join-Path $profile 'SKSE'
+    $before = @(Get-ChildItem -LiteralPath $folder -Filter 'threaddump-*' -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name)|$($_.LastWriteTimeUtc.Ticks)" })
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class SkyrimDevToolsDump
+{
+    [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+    public static void Press()
+    {
+        byte[] keys = { 17, 16, 123 };
+        foreach (byte key in keys) { keybd_event(key, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(30); }
+        System.Threading.Thread.Sleep(400);
+        for (int i = keys.Length - 1; i >= 0; i--) { keybd_event(keys[i], 0, 2, UIntPtr.Zero); System.Threading.Thread.Sleep(30); }
+    }
+}
+'@ -ErrorAction SilentlyContinue
+    [SkyrimDevToolsDump]::Press()
+    $deadline = [DateTime]::UtcNow.AddSeconds(20)
+    do {
+        Start-Sleep -Milliseconds 500
+        $now = @(Get-ChildItem -LiteralPath $folder -Filter 'threaddump-*' -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name)|$($_.LastWriteTimeUtc.Ticks)" })
+        $fresh = @($now | Where-Object { $before -notcontains $_ })
+    } until ($fresh.Count -gt 0 -or [DateTime]::UtcNow -ge $deadline)
+    if ($fresh.Count -gt 0) { Start-Sleep -Milliseconds 500 }
 }
 
 function Stop-Tree($Process) {

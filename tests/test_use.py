@@ -293,17 +293,41 @@ class UseTests(unittest.TestCase):
     def test_game_focus_returns_owner_and_input_can_require_focus(self):
         async def scenario():
             h = Harness()
-            await h.text("game_start", save="Fixture")
-            h.manager.methods["Window.focus"] = {}
+            await h.text("game_start", save="Fixture", headless=False)
             socket = h.sockets[0]
-            socket.results["Window.focus"] = {"ok": False, "headless": False, "foregroundPid": 42, "gamePid": 7}
-            focus = json.loads(await h.text("game_focus", timeout_s=0))
+            state = {"ok": False, "headless": False, "foregroundPid": 42, "gamePid": 7, "where": "host"}
+
+            async def fake_focus(pid=None, timeout=6.0):
+                return state
+
+            with patch("skyrim_devtools.use.server.focus_game", fake_focus):
+                focus = json.loads(await h.text("game_focus", timeout_s=0))
             self.assertEqual(focus["foregroundPid"], 42)
+            # the window is raised from the host process: the plugin is never asked to activate it
+            self.assertFalse(any(method.startswith("Window.") for method, _ in socket.calls))
             with self.assertRaisesRegex(Exception, "not in the foreground"):
                 await h.text("press_key", key="Tab", require_foreground=True)
             self.assertFalse(any(method == "Input.key" for method, _ in socket.calls))
             await h.text("press_key", key="Tab", phase="up", require_foreground=True)
             self.assertTrue(any(method == "Input.key" for method, _ in socket.calls))
+            await h.text("game_stop")
+        run(scenario())
+
+    def test_game_focus_leaves_a_headless_window_alone_and_refuses_remote_hosts(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start", save="Fixture")
+
+            async def never(pid=None, timeout=6.0):
+                raise AssertionError("a headless window must not be activated")
+
+            with patch("skyrim_devtools.use.server.focus_game", never):
+                focus = json.loads(await h.text("game_focus"))
+                self.assertTrue(focus["headless"])
+                h.manager.mode = "windowed"
+                h.host.ssh = ["ssh"]
+                with self.assertRaisesRegex(Exception, "runs on the game PC"):
+                    await h.text("game_focus")
             await h.text("game_stop")
         run(scenario())
 

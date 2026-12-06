@@ -16,6 +16,7 @@ import time
 
 from ..client import MAX_MESSAGE, TIMEOUT, ConnectionLost, RpcError, Session, observe
 from ..smoke import ACTIVE, LogonInactive, WindowsHost, require_active_logon
+from . import hang
 from .health import HealthWatch
 
 KEEPALIVE_SECONDS = 15
@@ -138,6 +139,7 @@ class GameManager:
         self.launch = None
         self.health_watch = HealthWatch(self.config)
         self.health_sampled = 0.0
+        self.hang_evidence = None  # what preserve_hang_evidence saved for the current session
 
     @property
     def alive(self):
@@ -211,6 +213,9 @@ class GameManager:
         async with self.lock:
             if self.alive:
                 return await self._status_locked(note="game already running; reusing the session")
+            if self.session_id and self.phase in {"crashed", "failed"}:
+                # the next launch overwrites the plugin logs of the game that just died or hung
+                await self.preserve_hang_evidence("relaunch", copy_always=True)
             plan = self.launch_plan(playtest_mode)
             retries = []
             stalls = early_deaths = 0
@@ -290,6 +295,7 @@ class GameManager:
     async def _release_game(self):
         """Stop the hung game and wait until its process and files are released, so the relaunch is clean."""
         await self._close_link()
+        await self.preserve_hang_evidence("stalled-start", copy_always=True)
         if self.session_id:
             with contextlib.suppress(Exception):
                 await self.host.stop(self.session_id, grace=5)
@@ -547,6 +553,8 @@ class GameManager:
             task, self.keepalive_task = self.keepalive_task, None
             if task is not None:
                 task.cancel()
+            # before anything is closed or killed: a hung game gets its thread dump and log copy while it still exists
+            evidence = await self.preserve_hang_evidence("stop")
             await self._close_game_menus()
             # stop through the host first: dropping the socket beforehand makes the game exit on its own,
             # which the host then records as an unrequested exit instead of a clean stop
@@ -562,12 +570,57 @@ class GameManager:
                        "host": {k: result.get(k) for k in ("phase", "exitCode", "reason")}}
             if "playtestMode" in result:
                 outcome["playtestMode"] = result["playtestMode"]
+            if result.get("phase") in {"forced", "crashed"}:
+                evidence = await self.preserve_hang_evidence("after-kill", copy_always=True) or evidence
+            if evidence:
+                outcome["hangEvidence"] = evidence
             if result.get("phase") == "crashed":
                 self.crash = {"hostPhase": result.get("phase"), "reason": result.get("reason"),
                               "exitCode": result.get("exitCode")}
                 await self._attach_crash_log(result)
                 outcome["crash"] = self.crash
             return outcome
+
+    def _evidence_dirs(self):
+        """(SKSE log folder, this run's evidence folder) for a host on this PC, else None.
+        A remote host.ps1 run saves its own evidence in the run folder on the game PC."""
+        config = getattr(self.host, "cfg", None) or {}
+        crash_dir, runs_dir = config.get("crashDir"), config.get("runsDir")
+        if not (self.session_id and crash_dir and runs_dir) or hasattr(self.host, "ssh"):
+            return None
+        return Path(crash_dir), Path(runs_dir) / self.session_id / "evidence"
+
+    async def _not_responding(self):
+        try:
+            async with asyncio.timeout(20):
+                health = await self.host.command("health")
+        except Exception:
+            return False
+        return health.get("running") is not False and health.get("responding") is False
+
+    async def preserve_hang_evidence(self, label, *, copy_always=False, force=False, dump=None):
+        """Save what explains a hang before the next launch overwrites it: CrashLogger's thread dump (only when the
+        game window is not responding) and a copy of the SKSE log folder into the run's evidence folder.
+        `copy_always` copies the logs even when the game answers (a crash, a kill, a relaunch); one capture is made
+        per session unless `force`; `dump` overrides the not-responding test for the thread dump.
+        Never raises. Returns the outcome, or None when there is nothing to do."""
+        dirs = self._evidence_dirs()
+        if dirs is None:
+            return None
+        if self.hang_evidence and self.hang_evidence.get("sessionId") == self.session_id and not force:
+            return None
+        hung = await self._not_responding()
+        if not (hung or copy_always):
+            return None
+        crash_dir, evidence_dir = dirs
+        try:
+            outcome = await hang.preserve(crash_dir, evidence_dir, label, dump=hung if dump is None else dump)
+        except Exception as error:
+            outcome = {"label": label, "error": f"{type(error).__name__}: {error}"}
+        outcome.update(sessionId=self.session_id, notResponding=hung)
+        self.hang_evidence = outcome
+        self.note_warning("hangEvidence", f"saved {outcome.get('path', 'nothing')} (not responding: {hung})")
+        return outcome
 
     async def stop_stray(self):
         """Stop a game this manager does not track, such as one started by a script that has since died."""

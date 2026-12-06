@@ -17,6 +17,7 @@ from mcp.server.fastmcp import FastMCP, Image
 
 from . import capture, combat, flows, modtest, ostim, perception, profile_tools, saves
 from .alerts import AlertBoard
+from .focus import focus_game
 from .manager import STUCK_CODE, GameError, GameManager, input_ready
 from .timeline import Recorder
 
@@ -325,14 +326,34 @@ def build_server(manager, recorder=None, board=None):
 
     @mcp.tool()
     async def game_focus(timeout_s: float = 2) -> str:
-        """Request the Skyrim window in the foreground and verify its owner. Windows can refuse the request.
-        Returns ok, the foreground title and PID, and the Skyrim PID. Leaves a headless window in place."""
+        """Request the Skyrim window in the foreground from outside the game and verify its owner. Windows can refuse
+        the request. Returns ok, the foreground title and PID, and the Skyrim PID. Leaves a headless window in place.
+        The game never activates itself (that hung it twice), no key is injected, and a window that is not
+        answering is left alone (reason not-responding). Needs the MCP server on the game PC. Call it once after
+        game_start, not in the middle of a scene."""
+        if not manager.alive:
+            raise GameError(f"no game is running (phase: {manager.phase}); call game_start first")
+        if manager.mode == "headless":
+            return dumps({"ok": False, "foreground": False, "headless": True, "where": "host"})
+        if hasattr(manager.host, "ssh"):
+            raise GameError("game_focus runs on the game PC: start the MCP server there, or bring the window forward by hand")
         deadline = time.monotonic() + max(0.0, min(timeout_s, 5.0))
         while True:
-            state = await native("Window.focus")
-            if state["ok"] or state["headless"] or time.monotonic() >= deadline:
+            state = await focus_game()
+            if state["ok"] or state.get("reason") in ("not-responding", "no-window") or time.monotonic() >= deadline:
                 return dumps(state)
-            await asyncio.sleep(0.15)
+            await asyncio.sleep(0.3)
+
+    @mcp.tool()
+    async def game_hang_dump() -> str:
+        """For a game that stopped answering: press CrashLogger's thread-dump hotkey (Thread Dump Hotkey in
+        CrashLogger.ini, Ctrl+Shift+F12) and copy the SKSE log folder into the run's evidence folder, without
+        stopping the game. game_stop does the same automatically for a game whose window is not responding. Only for
+        a host on this PC. Returns the dump file, the copy's path and the file counts."""
+        outcome = await manager.preserve_hang_evidence("manual", copy_always=True, force=True, dump=True)
+        if outcome is None:
+            raise GameError("nothing saved: no game session, or the host is not on this PC")
+        return dumps(outcome)
 
     @mcp.tool()
     async def game_stop(grace_seconds: int = 12) -> str:

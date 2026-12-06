@@ -31,7 +31,7 @@ server speaks plain stdio. When the client exits the server stops the game, so a
   opens. A synchronous save load waits for the fade. For an asynchronous load, use `wait_for(playable=true)`
   after the new load is underway.
 * Do not close the socket without stopping through the host: the game exits on its own, and the host records
-  that as `unrequested-exit`. `game_stop(grace_seconds=12)` closes open gameplay menus (quitting with the inventory open crashes the engine on one of its worker threads), asks the game to quit, kills it after the grace period, and reports `cleanExit` and `path` (`graceful`, `killed-after-Ns`, `closing-crashed`). A crash comes with `crash.log`: the crash logger's exception and top frames by module and Address Library id.
+  that as `unrequested-exit`. `game_stop(grace_seconds=12)` closes open gameplay menus (quitting with the inventory open crashes the engine on one of its worker threads), asks the game to quit, kills it after the grace period, and reports `cleanExit` and `path` (`graceful`, `killed-after-Ns`, `closing-crashed`). When the game window is not responding (and the host is on this PC), `game_stop` first presses CrashLogger's thread-dump hotkey and copies the SKSE log folder to the run's `evidence/skse-stop/` folder (`hangEvidence` in the result); a crash or kill and a relaunch after one also copy the folder, so the next launch cannot overwrite the plugin logs. A crash comes with `crash.log`: the crash logger's exception and top frames by module and Address Library id.
 * `game_start` and `skyrim-devtools-smoke` refuse at once when the test account's Windows logon session is not active (for example disconnected because another account holds the console): a game started there has no display and hangs before the main menu, headless or windowed. Log that account on at the PC, then start again. A host script without the `logon` action is not checked.
 * The engine sometimes dies about a second after launch (null call on its audio thread, before any plugin code runs; about 1 start in 15). `game_start` repeats such a start up to twice and lists the crashes under `startRetries`.
 
@@ -64,7 +64,7 @@ So: one process for the whole batch, one call per step, structured state over sc
 
 | Group | Tools |
 | --- | --- |
-| Lifecycle | `game_start {headless=true, save?, setup?}`, `game_stop`, `game_status`, `game_save {name, keep=true}` (the host wipes its Saves folder on every launch; `game_save` also copies the file to the fixtures folder so `game_start {save: name}` finds it later) |
+| Lifecycle | `game_start {headless=true, save?, setup?}`, `game_stop`, `game_status`, `game_focus {timeout_s=2}` (brings the window forward from the MCP process, see [Focus and hangs](setup.md#focus-and-hangs)), `game_hang_dump` (thread dump + SKSE log copy while the game still runs), `game_save {name, keep=true}` (the host wipes its Saves folder on every launch; `game_save` also copies the file to the fixtures folder so `game_start {save: name}` finds it later) |
 | Observe | `snapshot`, `list_menus {open_only}`, `events_list`, `events_subscribe`, `events_drain {types?, limit}`, `wait_for` |
 | Act | `open_menu`, `close_menu`, `console {command, target}`, `console_batch {commands, target}`, `press_key`, `press_control`, `mouse`, `release_all_input`, `look {yaw_deg, pitch_deg}` |
 | Saves and world | `list_saves`, `load_save {name, wait, setup?}`, `reload {wait, setup?}`, `center_on_cell` |
@@ -277,7 +277,7 @@ For a non-technical audience: game footage beside an "agent view" panel (tool ca
 1. `game_start headless=false`, then `capture_start {fps=30, width=1920}`. The host records the desktop with
    ffmpeg (winget `Gyan.FFmpeg`, user scope) from an interactive scheduled task, GDI capture first and
    desktop duplication as fallback, GPU H.264 (AMF) with libx264 fallback, video only. It re-focuses the game
-   afterwards (an unfocused windowed game stops answering). Measured cost on the test PC: no change in
+   afterwards from the host process, with no injected key (an unfocused windowed game stops answering). Measured cost on the test PC: no change in
    `Perf.frameStats` (59.95 fps before, 59.94 during) in a short test. In a 110-minute session the game sank to
    4-15 fps from multi-second hitches (median frame still 16.7 ms), and stopping the capture did not help, so
    the capture is not the main suspect for long-session hitches. Install the task once with

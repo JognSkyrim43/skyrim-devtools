@@ -60,7 +60,7 @@ def evaluate(health, samples, config=None):
         return warnings
     if health.get("responding") is False:
         warnings.append({"code": "notResponding", "severity": "error",
-                         "message": "the game window is not answering; it is probably hung: game_stop and game_start"})
+                         "message": "the game window is not answering; it is probably hung: game_stop (saves a thread dump and the SKSE logs first) and game_start"})
     if health["threads"] >= settings["healthThreadWarn"]:
         warnings.append({"code": "threadCount", "severity": "warn",
                          "message": f"the game has {health['threads']} threads (limit {settings['healthThreadWarn']}); "

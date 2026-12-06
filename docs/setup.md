@@ -115,6 +115,36 @@ Copy-Item windows/host.ps1 "$scratch/host.ps1"
 powershell -NoProfile -ExecutionPolicy RemoteSigned -File "$scratch/host.ps1" install-task
 ~~~
 
+## Focus and hangs
+
+**Focus.** The plugin never activates the game window. `game_focus` and the capture task's re-focus run in a
+process outside the game: `skyrim_devtools/use/focus.py` (the MCP server starts it as a child with a timeout, so a
+window that stops answering cannot stall the server) and `Restore-GameFocus` in `host.ps1`. Windows only lets the
+foreground owner hand the foreground over, so the helper attaches its input queue to the current foreground
+thread for one `SetForegroundWindow` call (`AttachThreadInput`), and falls back to a minimise/restore cycle.
+No key is injected: a synthetic Alt press is also a press of whatever the mod under test binds to Alt. A window that
+is not responding is left alone (`reason: not-responding`). `game_focus` needs the MCP server on the game PC; with an
+SSH host it refuses. `Window.focus` in the plugin is read-only, and headless placement hands the foreground back
+from a short-lived worker thread, not from the UI task. Call `game_focus` once right after `game_start`, not in the
+middle of a scene.
+
+**Hang evidence.** A hung main thread cannot say what it waits for; a dump of every thread can. Set
+`Thread Dump Hotkey = 17, 16, 123` (Ctrl+Shift+F12) in `CrashLogger.ini` (CrashLogger SSE AE VR; `Enable Thread
+Dump Hotkey = true`). Its monitor thread polls `GetAsyncKeyState`, so a key pressed from another process reaches it
+whichever window has the focus, and it writes `threaddump-*.log` next to the crash logs. When the window is not
+responding, `game_stop` (and `game_hang_dump` on demand) presses the hotkey, waits for that file, and copies the
+SKSE log folder into the run's `evidence/skse-<label>/` folder (minidumps and files over 200 MB stay behind). A
+crash, a kill and a relaunch after one copy the folder too, because the next launch overwrites Magelight.log and
+the other plugin logs. With a local host (one that has `cfg.crashDir` and `cfg.runsDir`, such as the MO2 host) the
+manager does this; `host.ps1` does the same for the SSH host (`Send-ThreadDump` before the close request,
+`evidence\skse\` in `Save-Evidence`). The hotkey is the only synthetic input the harness sends.
+
+**Building and installing the plugin changes.** The DLL is not installed by a build. Close Skyrim, build with
+`tools/pc_build_remote.ps1 -Action build -Name <dir>` after copying `native/` to
+`%USERPROFILE%\.local\skyrim-devtools\pc-build\<dir>\src` (or `tools/pc-build` from a Mac), then copy
+`pc-build\<dir>\build\SkyrimDevTools.dll` over the installed `SkyrimDevTools.dll`. Restart the MCP server to pick up
+the Python changes.
+
 ## Run from the Mac
 
 Use a key-based SSH connection to the Windows test account. Create

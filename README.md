@@ -27,6 +27,8 @@ into tools Claude can call, the way browser-use does for a browser.
 - Every tool reply carries active alerts: quest stalled, action loops, combat stalemate, death loop, falling,
   blind camera, menu left open, low fps, crime, unreachable targets, stuck movement.
 - Game health (threads, memory, responsiveness) for long sessions; `perf_check`, `perf_hitches` and frame stats.
+- A hung game leaves evidence: `game_stop` and `game_hang_dump` press CrashLogger's thread-dump hotkey and copy the SKSE
+  logs into the run's evidence folder; `game_focus` raises the window from outside the game ([setup](docs/setup.md#focus-and-hangs)).
 
 **Video composer**
 - `capture_start` / `narrate` / `capture_stop` record footage and a timeline; `skyrim-devtools-video` composes
