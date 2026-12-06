@@ -900,6 +900,53 @@ class UseTests(unittest.TestCase):
             await h.manager.stop()
         run(scenario())
 
+    def test_vn_tools_correlate_live_page_results_and_refusal_ack(self):
+        async def scenario(path):
+            h = Harness()
+            await h.text("game_start")
+            h.manager.config["ostimLog"] = str(path)
+            socket = h.sockets[0]
+            send = socket.send
+            state = {"storyId": "demo", "beatId": "a", "lineIndex": 0, "text": "Ready.\nGo.", "choices": []}
+            seen = []
+
+            async def respond(raw):
+                request = json.loads(raw)
+                if request["method"] == "Console.execute":
+                    params = request["params"]
+                    command, operation, *args, ticket = params["command"].split()
+                    self.assertEqual(command, "OSVCall")
+                    self.assertEqual(params["target"], "none")
+                    seen.append((operation, args, ticket))
+                    if operation == "refusal":
+                        socket.results["Console.execute"] = {"lines": [
+                            f'OSVCall: test {ticket} {json.dumps({"ok": True, "queued": True, "fixture": args[0]})}',
+                        ]}
+                    else:
+                        socket.results["Console.execute"] = {"lines": ["Syntax error"]}
+                        result = {
+                            "vn-state": {"ok": True, "state": state},
+                            "vn-next": {"ok": False, "reason": "last-line", "state": state},
+                            "vn-choose": {"ok": True, "chosen": int(args[0]) if args else 0},
+                        }[operation]
+                        with path.open("a", encoding="utf-8") as handle:
+                            handle.write(f'OSVCall: test previous {json.dumps({"ok": False, "reason": "stale"})}\n')
+                            handle.write(f"[info] OSVCall: test {ticket} {json.dumps(result)}\n")
+                await send(raw)
+
+            socket.send = respond
+            self.assertEqual(json.loads(await h.text("vn_state"))["state"], state)
+            self.assertEqual(json.loads(await h.text("vn_next"))["reason"], "last-line")
+            self.assertEqual(json.loads(await h.text("vn_choose", index=2))["chosen"], 2)
+            self.assertEqual(json.loads(await h.text("osv_refusal", fixture="long"))["queued"], True)
+            self.assertEqual([(op, args) for op, args, _ in seen],
+                             [("vn-state", []), ("vn-next", []), ("vn-choose", ["2"]), ("refusal", ["long"])])
+            self.assertEqual(len({ticket for _, _, ticket in seen}), 4)
+            await h.manager.stop()
+
+        with tempfile.TemporaryDirectory() as root:
+            run(scenario(Path(root) / "OStimVN.log"))
+
     def test_preflight_reports_missing_live_methods(self):
         async def scenario():
             h = Harness()

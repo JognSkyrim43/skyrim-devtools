@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import time
 from urllib.request import ProxyHandler, build_opener
+from uuid import uuid4
 
 from .manager import GameError
 
@@ -137,30 +138,16 @@ class SceneLog:
 def register(mcp, manager):
     calls = asyncio.Lock()
 
-    @mcp.tool()
-    async def osv_call(operation: str, key: str | None = None, value: int | None = None,
-                       timeout_s: float = 5) -> str:
-        """Call OStim VN and return its structured result. Operations are flag, check, start, choice,
-        playing and version. check/start use OStim VN's current console selection rules. key is a story
-        or flag ID; value sets a signed flag. Asynchronous Papyrus replies come from the OStim VN log."""
-        if operation not in {"flag", "check", "start", "choice", "playing", "version"}:
-            raise GameError("operation must be flag, check, start, choice, playing or version")
-        if (operation == "playing" and key is not None or
-                operation != "playing" and (key is None or not COMMAND_ID.fullmatch(key))):
-            raise GameError("supply a story or flag ID for this operation; playing takes no key")
-        if value is not None and (operation != "flag" or not -(2**31) <= value < 2**31):
-            raise GameError("value is a signed 32-bit integer for the flag operation")
-        pattern = call_pattern(operation, key)
+    async def console_result(command, operation, parse, timeout_s):
         log = getattr(manager.host, "ostim_log_path", None) or manager.config.get("ostimLog")
-        command = " ".join(str(part) for part in ("OSVCall", operation, key, value) if part is not None)
         async with calls:
             path = Path(log) if log else None
             before = path.stat() if path and path.is_file() else None
             offset = before.st_size if before else 0
             result = await manager.call("Console.execute", command=command, target="none", retry_on_disconnect=False)
             for line in result.get("lines", []):
-                if match := pattern.search(line.strip()):
-                    return json.dumps(call_result(operation, key, match))
+                if (parsed := parse(line.strip())) is not None:
+                    return json.dumps(parsed)
             if path is None:
                 return json.dumps({"ok": False, "reason": "ostim-log-not-configured", "operation": operation})
             deadline = time.monotonic() + max(0, min(timeout_s, 30))
@@ -176,14 +163,82 @@ def register(mcp, manager):
                             if not line.endswith(b"\n"):
                                 break
                             offset += len(line)
-                            if match := pattern.search(line.decode("utf-8", errors="replace").rstrip()):
-                                return json.dumps(call_result(operation, key, match))
+                            if (parsed := parse(line.decode("utf-8", errors="replace").rstrip())) is not None:
+                                return json.dumps(parsed)
                 except FileNotFoundError:
                     pass
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return json.dumps({"ok": False, "reason": "osv-call-result-timeout", "operation": operation})
                 await asyncio.sleep(min(0.1, remaining))
+
+    @mcp.tool()
+    async def osv_call(operation: str, key: str | None = None, value: int | None = None,
+                       timeout_s: float = 5) -> str:
+        """Call OStim VN and return its structured result. Operations are flag, check, start, choice,
+        playing and version. check/start use OStim VN's current console selection rules. key is a story
+        or flag ID; value sets a signed flag. Asynchronous Papyrus replies come from the OStim VN log."""
+        if operation not in {"flag", "check", "start", "choice", "playing", "version"}:
+            raise GameError("operation must be flag, check, start, choice, playing or version")
+        if (operation == "playing" and key is not None or
+                operation != "playing" and (key is None or not COMMAND_ID.fullmatch(key))):
+            raise GameError("supply a story or flag ID for this operation; playing takes no key")
+        if value is not None and (operation != "flag" or not -(2**31) <= value < 2**31):
+            raise GameError("value is a signed 32-bit integer for the flag operation")
+        pattern = call_pattern(operation, key)
+
+        def parse(line):
+            if match := pattern.search(line):
+                return call_result(operation, key, match)
+
+        command = " ".join(str(part) for part in ("OSVCall", operation, key, value) if part is not None)
+        return await console_result(command, operation, parse, timeout_s)
+
+    async def vn_command(operation, timeout_s, arg=None):
+        ticket = uuid4().hex
+        prefix = f"OSVCall: test {ticket} "
+
+        def parse(line):
+            _, found, payload = line.partition(prefix)
+            if not found:
+                return None
+            try:
+                result = json.loads(payload)
+            except ValueError:
+                return None
+            if isinstance(result, dict) and type(result.get("ok")) is bool:
+                return result
+
+        command = " ".join(str(part) for part in ("OSVCall", operation, arg, ticket) if part is not None)
+        return await console_result(command, operation, parse, timeout_s)
+
+    @mcp.tool()
+    async def vn_state(timeout_s: float = 5) -> str:
+        """Inspect the live OStim VN overlay's story, beat, line, speaker, text, actor emotions and shown choices.
+        Requires OStim VN dev commands and access to its info-level log (host path or ostimLog)."""
+        return await vn_command("vn-state", timeout_s)
+
+    @mcp.tool()
+    async def vn_next(timeout_s: float = 5) -> str:
+        """Advance one displayed OStim VN story line within the current beat and return state.
+        On a paginated final line, reveal its final page so choices can appear. Requires the same setup as vn_state."""
+        return await vn_command("vn-next", timeout_s)
+
+    @mcp.tool()
+    async def vn_choose(index: int, timeout_s: float = 5) -> str:
+        """Select a currently shown OStim VN choice by its 0-based index from vn_state and return state.
+        A successful response with busy=true means the destination is still loading. Query vn_state to follow it."""
+        if type(index) is not int or not 0 <= index < 2**31:
+            raise GameError("index must be a non-negative 32-bit choice index")
+        return await vn_command("vn-choose", timeout_s, index)
+
+    @mcp.tool()
+    async def osv_refusal(fixture: str, timeout_s: float = 5) -> str:
+        """Queue the OStim VN refusal fixture short or long through its native message-box queue.
+        A successful result confirms queuing. Use popup_inspect to verify delivery during idle gameplay."""
+        if fixture not in {"short", "long"}:
+            raise GameError("fixture must be short or long")
+        return await vn_command("refusal", timeout_s, fixture)
 
     @mcp.tool()
     async def osv_cast_preflight(story: str, radius: float = 2000,
