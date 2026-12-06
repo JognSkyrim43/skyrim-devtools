@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 import time
+from urllib.request import ProxyHandler, build_opener
 
 from .manager import GameError
 
@@ -14,6 +15,58 @@ START = re.compile(r"scene start \(thread (\d+), ([^)]*)\)(.*)")
 SCRIPT = re.compile(r" - script (\S+)")
 END = re.compile(r"scene end \(thread (\d+)\)")
 RUN = re.compile(r"ModEvent OSV_ScriptRun(Start|End) \((\{.*\}),\s*(-?\d+(?:\.\d+)?)\)")
+
+
+COMMAND_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+
+
+def call_pattern(operation, key):
+    key = re.escape(key or "")
+    forms = {
+        "flag": rf"flag {key} = (?P<value>-?\d+)",
+        "check": rf'CheckScript(?:Nearby)?\({key}\) = "(?P<value>.*)"',
+        "start": rf"StartScript(?:Nearby|With)?\({key}\) = (?P<value>-?\d+)",
+        "choice": rf"last choice in {key}: '(?P<value>.*)'",
+        "version": rf'GetScriptVersion\({key}\) = "(?P<value>.*)"',
+        "playing": r"playing: '(?P<value>[^']*)'(?: \(story '(?P<story>[^']*)'\))?",
+    }
+    return re.compile(r"OSVCall: " + forms[operation] + r"$")
+
+
+def call_result(operation, key, match):
+    value = int(match["value"]) if operation in {"flag", "start"} else match["value"]
+    result = {"ok": True, "operation": operation, "key": key, "value": value}
+    if operation == "playing":
+        result["story"] = match["story"]
+    elif operation == "check":
+        result["eligible"] = value == ""
+    elif operation == "start":
+        result["started"] = value >= 0
+    return result
+
+
+def cast_requirements(scripts, story):
+    versions = []
+    for script_id, script in scripts.items():
+        if script_id != story and script.get("versionOf") != story:
+            continue
+        roles = [{"role": role, "characterId": spec.get("id") or ("player" if role == "player" else None),
+                  "optional": spec.get("optional") is True}
+                 for role, spec in (script.get("cast") or {}).items()]
+        pairing = script.get("pairing")
+        beats = script.get("beats") or {}
+        entry = beats.get(script.get("start")) or {}
+        scene = entry.get("scene") or next((beat["scene"] for beat in beats.values() if beat.get("scene")), None)
+        versions.append({"version": script_id, "roles": roles, "pairing": pairing,
+                         "actorCount": len(pairing) if isinstance(pairing, (str, list)) and pairing else None,
+                         "startScene": scene})
+    return versions
+
+
+def web_read(port, path):
+    opener = build_opener(ProxyHandler({}))
+    with opener.open(f"http://127.0.0.1:{port}/api/{path}", timeout=4) as response:
+        return json.load(response)
 
 
 class SceneLog:
@@ -82,6 +135,101 @@ class SceneLog:
 
 
 def register(mcp, manager):
+    calls = asyncio.Lock()
+
+    @mcp.tool()
+    async def osv_call(operation: str, key: str | None = None, value: int | None = None,
+                       timeout_s: float = 5) -> str:
+        """Call OStim VN and return its structured result. Operations are flag, check, start, choice,
+        playing and version. check/start use OStim VN's current console selection rules. key is a story
+        or flag ID; value sets a signed flag. Asynchronous Papyrus replies come from the OStim VN log."""
+        if operation not in {"flag", "check", "start", "choice", "playing", "version"}:
+            raise GameError("operation must be flag, check, start, choice, playing or version")
+        if (operation == "playing" and key is not None or
+                operation != "playing" and (key is None or not COMMAND_ID.fullmatch(key))):
+            raise GameError("supply a story or flag ID for this operation; playing takes no key")
+        if value is not None and (operation != "flag" or not -(2**31) <= value < 2**31):
+            raise GameError("value is a signed 32-bit integer for the flag operation")
+        pattern = call_pattern(operation, key)
+        log = getattr(manager.host, "ostim_log_path", None) or manager.config.get("ostimLog")
+        command = " ".join(str(part) for part in ("OSVCall", operation, key, value) if part is not None)
+        async with calls:
+            path = Path(log) if log else None
+            before = path.stat() if path and path.is_file() else None
+            offset = before.st_size if before else 0
+            result = await manager.call("Console.execute", command=command, target="none", retry_on_disconnect=False)
+            for line in result.get("lines", []):
+                if match := pattern.search(line.strip()):
+                    return json.dumps(call_result(operation, key, match))
+            if path is None:
+                return json.dumps({"ok": False, "reason": "ostim-log-not-configured", "operation": operation})
+            deadline = time.monotonic() + max(0, min(timeout_s, 30))
+            while True:
+                try:
+                    with path.open("rb") as handle:
+                        current = path.stat()
+                        if ((before and (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino)) or
+                                current.st_size < offset):
+                            return json.dumps({"ok": False, "reason": "log-replaced", "operation": operation})
+                        handle.seek(offset)
+                        for line in handle:
+                            if not line.endswith(b"\n"):
+                                break
+                            offset += len(line)
+                            if match := pattern.search(line.decode("utf-8", errors="replace").rstrip()):
+                                return json.dumps(call_result(operation, key, match))
+                except FileNotFoundError:
+                    pass
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return json.dumps({"ok": False, "reason": "osv-call-result-timeout", "operation": operation})
+                await asyncio.sleep(min(0.1, remaining))
+
+    @mcp.tool()
+    async def osv_cast_preflight(story: str, radius: float = 2000,
+                                 explicit_character_ids: list[str] | None = None) -> str:
+        """Read OStim VN's live script and nearby actor catalogs. Show each version's declared roles and
+        pairing, the full nearby cast, and which named roles are absent nearby or from the supplied explicit
+        character IDs. This helps explain an incomplete explicit cast before calling OSVCall check/start.
+        Requires the OStim VN web server on this machine (config ostimWebPort, default 8790)."""
+        if not manager.alive:
+            raise GameError("a live game is required for OStim cast preflight")
+        default_port = 8790 if getattr(manager.host, "ostim_log_path", None) else None
+        port = manager.config.get("ostimWebPort", default_port)
+        if port is None:
+            raise GameError("configure ostimWebPort for the local or forwarded OStim VN web server")
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise GameError("ostimWebPort must be 1?65535")
+        radius = max(100, min(radius, 20000))
+        try:
+            scripts, actors = await asyncio.gather(asyncio.to_thread(web_read, port, "scripts"),
+                asyncio.to_thread(web_read, port, f"nearby?radius={radius:g}"))
+        except (OSError, ValueError) as error:
+            raise GameError(f"OStim VN web catalog unavailable: {error}") from error
+        versions = cast_requirements(scripts, story)
+        nearby = {str(actor.get("id", "")).casefold() for actor in actors}
+        explicit = {"player", *(actor.casefold() for actor in explicit_character_ids or [])}
+        scene_counts = {}
+        if any(version["actorCount"] is None and version["startScene"] for version in versions):
+            try:
+                scenes = await asyncio.to_thread(web_read, port, "scenes")
+                scene_counts = {scene["id"].casefold(): len(scene.get("actors") or []) for scene in scenes}
+            except (OSError, ValueError):
+                pass  # The declared cast and nearby catalog are still available.
+        for version in versions:
+            if version["actorCount"] is None and version["startScene"]:
+                version["actorCount"] = scene_counts.get(version["startScene"].casefold())
+            required = [role for role in version["roles"] if not role["optional"] and role["characterId"]]
+            version["missingNearby"] = [role for role in required if role["characterId"].casefold() not in nearby]
+            if explicit_character_ids is not None:
+                explicit_count = 1 + sum(actor.casefold() != "player" for actor in explicit_character_ids)
+                count = version["actorCount"]
+                version["explicitCountMatches"] = count == explicit_count if count is not None else None
+                version["missingFromExplicitCast"] = [role for role in required
+                                                      if role["characterId"].casefold() not in explicit]
+        return json.dumps({"ok": bool(versions), "story": story, "versions": versions,
+                           "discoveredCast": actors, "radius": radius})
+
     @mcp.tool()
     async def ostim_wait(action: str, story: str | None = None, version: str | None = None,
                          run_id: str | None = None, thread_id: int | None = None,

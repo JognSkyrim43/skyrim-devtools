@@ -5,9 +5,12 @@ import asyncio
 import base64
 import contextlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import shutil
+import sys
 import time
 
 from mcp.server.fastmcp import FastMCP, Image
@@ -94,6 +97,25 @@ def dig(value, path):
         else:
             return None
     return value
+
+
+def tutorial_text(tree):
+    """Collect displayed Scaleform text fields from the bounded tutorial movie dump."""
+    fields = []
+
+    def visit(value):
+        if isinstance(value, dict) and value.get("_visible") is not False:
+            for key, child in value.items():
+                if key.casefold() == "text" and isinstance(child, str) and child.strip():
+                    fields.append(child.strip())
+                elif isinstance(child, (dict, list)):
+                    visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+
+    visit(tree)
+    return list(dict.fromkeys(fields))[:12]
 
 
 def image_parts(result):
@@ -227,6 +249,8 @@ def build_server(manager, recorder=None, board=None):
             raise GameError(UNAVAILABLE.format(method))
         return await manager.call(method, **params)
 
+    quest_check = flows.register(mcp, native, manager)
+
     async def sync_alerts(history=False, limit=50):
         """Fetch the plugin's own view (also after lost events); returns it, or None without the alerts module."""
         if not manager.alive or not manager.has_method("Alerts.state"):
@@ -275,6 +299,29 @@ def build_server(manager, recorder=None, board=None):
     async def game_launch_plan(playtest_mode: bool | None = None) -> str:
         """Report the selected profile and optional overrides for the next launch without starting anything."""
         return dumps(manager.launch_plan(playtest_mode))
+
+    @mcp.tool()
+    async def game_preflight(required_methods: list[str] | None = None) -> str:
+        """Check daemon freshness, host reachability, tool paths and live DLL compatibility without launching.
+        required_methods lists RPCs the run needs. With no game the native compatibility is unknown."""
+        daemon = daemon_state()
+        result = {"daemon": daemon, "tools": {name: shutil.which(name) for name in ("git", "rg", "powershell", "pwsh")},
+                  "python": sys.executable, "plugin": None,
+                  "powershellCommand": "powershell -NoProfile -ExecutionPolicy Bypass -File <script.ps1>"}
+        try:
+            result["host"] = await manager.host.command("active" if manager.alive else "idle")
+        except (OSError, RuntimeError, TimeoutError) as error:
+            result.update(ok=False, reason="host-unavailable", error=str(error))
+            return dumps(result)
+        status = await manager.status()
+        if status.get("phase") == "running":
+            result["plugin"] = status["plugin"]
+        missing = [name for name in required_methods or [] if not manager.has_method(name)] if result["plugin"] else None
+        result["missingRequiredMethods"] = missing
+        compatible = (missing == [] if required_methods else not (result["plugin"] or {}).get("stale", False))
+        host_ready = result["plugin"] is not None or result["host"].get("idle") is True
+        result["ok"] = not daemon["stale"] and host_ready and compatible
+        return dumps(result)
 
     @mcp.tool()
     async def game_focus(timeout_s: float = 2) -> str:
@@ -484,6 +531,33 @@ def build_server(manager, recorder=None, board=None):
                                                    target["pos"], max(1, min(1000, tolerance))))
         return dumps(result)
 
+    @mcp.tool()
+    async def actor_ready(ref_id: str, timeout_s: float = 5, max_distance: float | None = None) -> str:
+        """Wait for a living, loaded actor within reach, outside combat/scenes, with a stable AI package.
+        Reports the package, scene, distance, and readiness reason. Leaves the actor where they are."""
+        return dumps(await flows.actor_readiness(native, ref_id, timeout_s, max_distance))
+
+    @mcp.tool()
+    async def actor_relocate(ref_id: str, destination_ref_id: str = "00000014", timeout_s: float = 5,
+                             tolerance: float = 64, max_distance: float | None = None) -> str:
+        """Move an enabled NPC to a placed reference (defaults to the player). For an offset use a nearby
+        marker as the destination. Wait for the actual cell and position, then report activation readiness."""
+        move = await native("Actor.moveTo", refID=ref_id, destinationID=destination_ref_id, retry_on_disconnect=False)
+        deadline = time.monotonic() + max(0, min(timeout_s, 30))
+        tolerance = max(1, min(tolerance, 500))
+        while True:
+            state = await native("Ref.get", refID=ref_id)
+            pos = state.get("pos")
+            arrived = ((state.get("cell") or {}).get("formID") == move["cell"]["formID"] and
+                       pos is not None and math.dist(pos, move["pos"]) <= tolerance)
+            remaining = deadline - time.monotonic()
+            if arrived:
+                ready = await flows.actor_readiness(native, ref_id, remaining, max_distance)
+                return dumps({**move, "arrived": True, "ready": ready["ready"], "readiness": ready})
+            if remaining <= 0:
+                return dumps({**move, "arrived": False, "reason": "destination-not-reached", "actor": state})
+            await asyncio.sleep(min(0.15, remaining))
+
     # ---- waiting and events -------------------------------------------------------------------
 
     @mcp.tool()
@@ -665,33 +739,50 @@ def build_server(manager, recorder=None, board=None):
 
     @mcp.tool()
     async def popup_inspect(tutorial_details: bool = False) -> str:
-        """Inspect vanilla message boxes and identify open Tutorial Menus, including their input context."""
+        """Inspect message boxes and identify an open Tutorial Menu and its displayed Scaleform text."""
         box = await native("UI.messageBox")
         menus = await manager.call("UI.listMenus")
         tutorial = next((menu for menu in menus if menu["open"] and menu["name"] == TUTORIAL_MENU), None)
         result = {"messageBox": box, "tutorial": tutorial}
-        if tutorial and tutorial_details:
-            result["tutorialUI"] = await native("UI.dump", menu=TUTORIAL_MENU, depth=3)
+        if tutorial:
+            try:
+                movie = await native("UI.dump", menu=TUTORIAL_MENU, depth=6)
+                tutorial["text"] = tutorial_text(movie.get("value"))
+                tutorial["textTruncated"] = movie.get("truncated", False)
+                if tutorial_details:
+                    result["tutorialUI"] = movie
+            except GameError as error:
+                tutorial["text"] = []
+                tutorial["textError"] = str(error)
         return dumps(result)
 
     @mcp.tool()
-    async def popup_dismiss() -> str:
-        """Use the active message box's designated cancel button or close the vanilla Tutorial Menu.
-        Verifies closure and leaves popups without a cancel action open."""
-        box = await native("UI.messageBox")
+    async def popup_dismiss(kind: str = "auto") -> str:
+        """Dismiss kind=tutorial, message-box or auto (message box first). Message boxes use their engine
+        cancel action. A tutorial dismissal targets only the Tutorial Menu, even under another overlay."""
+        if kind not in {"auto", "tutorial", "message-box"}:
+            raise GameError("kind must be auto, tutorial or message-box")
+        box = {} if kind == "tutorial" else await native("UI.messageBox")
         if box.get("open"):
-            result = await native("UI.messageBoxDismiss")
+            result = await native("UI.messageBoxDismiss", retry_on_disconnect=False)
             menu = "MessageBoxMenu"
             if not result["dismissed"]:
                 return dumps({**result, "ok": False, "menu": menu})
+        elif kind == "message-box":
+            return dumps({"ok": False, "reason": "no-message-box"})
         else:
             menus = await manager.call("UI.listMenus")
             menu = TUTORIAL_MENU
             if not any(m["name"] == menu and m["open"] for m in menus):
                 return dumps({"ok": False, "reason": "no-supported-popup"})
-            result = await manager.call("UI.closeMenu", name=menu, wait=True)
-        state = json.loads(await wait_for(menu_closed=menu, timeout_s=3))
-        return dumps({**result, "ok": state["ok"], "menu": menu, "state": state["state"]})
+            result = await manager.call("UI.closeMenu", name=menu, wait=True, retry_on_disconnect=False)
+        deadline = time.monotonic() + 3
+        while True:
+            menus = await manager.call("UI.listMenus")
+            opened = any(m["name"] == menu and m["open"] for m in menus)
+            if not opened or time.monotonic() >= deadline:
+                return dumps({**result, "ok": not opened, "menu": menu})
+            await asyncio.sleep(0.1)
 
     @mcp.tool()
     async def dialogue_state() -> str:
@@ -700,36 +791,112 @@ def build_server(manager, recorder=None, board=None):
         conversations the NPC started too."""
         return dumps(await native("Dialogue.state"))
 
+    def quest_expectations(after_quest):
+        if after_quest is None:
+            return None
+        allowed = {"quest", "stage", "min_stage", "status", "objectives"}
+        if (not after_quest.get("quest") or set(after_quest) - allowed or
+                not any(after_quest.get(key) is not None for key in allowed - {"quest"})):
+            raise GameError("after_quest needs quest and an expected stage, min_stage, status or objectives")
+        flows.objective_failures([], after_quest.get("objectives"))
+        return after_quest
+
+    async def wait_topic(ticket, timeout_ms, skip, after_quest=None, wait_for_story=None,
+                         story_version=None, story_timeout_s=30):
+        if (ticket.get("session") != manager.session_id or type(ticket.get("eventCursor")) is not int or
+                not 0 <= ticket["eventCursor"] <= manager.event_total or not ticket.get("speaker") or
+                not (ticket.get("topicId") or ticket.get("infoId"))):
+            raise GameError("pass the topicTicket from dialogue_select in the current game session")
+        if "dialogueTopicEnd" not in manager.subscribed:
+            raise GameError("the DLL does not provide the dialogueTopicEnd event")
+        if story_version and not wait_for_story:
+            raise GameError("story_version needs wait_for_story")
+        if wait_for_story and not ticket.get("ostimCursor"):
+            raise GameError("pass wait_for_story on dialogue_select to mark the log before the click")
+        ms = 30000 if timeout_ms is None else timeout_ms
+        if not 100 <= ms <= 120000:
+            raise GameError("timeout_ms must be in 100?120000")
+        deadline = time.monotonic() + ms / 1000
+        idle = asyncio.create_task(native("Dialogue.waitIdle", timeoutMs=ms, skip=skip, since=ticket.get("lineCursor")))
+        try:
+            ended = await flows.wait_for_topic_end(manager, ticket, deadline)
+            was_idle = idle.done()
+            dialogue = await idle
+        finally:
+            if not idle.done():
+                idle.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await idle
+        remaining = int((deadline - time.monotonic()) * 1000)
+        if ended["ok"] and was_idle and dialogue.get("status") in {"topics", "idle"} and remaining >= 100:
+            dialogue = await native("Dialogue.waitIdle", timeoutMs=remaining, skip=skip, since=ticket.get("lineCursor"))
+        result = {**dialogue, "topicEnd": ended, "ok": ended["ok"] and dialogue.get("status") != "timeout"}
+        if ended["ok"] and after_quest:
+            result["questAction"] = json.loads(await quest_check(**after_quest, timeout_s=story_timeout_s))
+            result["ok"] = result["ok"] and result["questAction"]["ok"]
+        if ended["ok"] and wait_for_story:
+            result["ostim"] = json.loads(await ostim_wait("start", story=wait_for_story, version=story_version,
+                since=ticket["ostimCursor"], timeout_s=story_timeout_s))
+            result["ok"] = result["ok"] and result["ostim"]["ok"]
+        return result
+
     @mcp.tool()
     async def dialogue_select(index: int | None = None, text: str | None = None, wait: bool = False,
                               skip: bool = False, timeout_ms: int | None = None,
                               wait_for_story: str | None = None, story_version: str | None = None,
-                              story_timeout_s: float = 30) -> str:
-        """Choose a dialogue topic by 0-based index from dialogue_state, or by its text (Dialogue.select).
-        Refused while a line is still being spoken; call dialogue_wait first. Then call dialogue_wait to
-        collect the NPC's reply and the next topics, or pass wait=true to combine those steps. With
-        wait=true, skip=true captures the lines but skips the rest of their audio. wait_for_story marks
-        the OStim VN log before the click and waits for that story's actual scene instead of dialogue idle."""
+                              story_timeout_s: float = 30, wait_for_topic_end: bool = False,
+                              after_quest: dict | None = None) -> str:
+        """Choose a topic by 0-based index or text. wait=true collects the reply, skip=true skips captured
+        audio. wait_for_topic_end=true waits for the engine to finish this topic, including silent INFOs.
+        after_quest={quest, stage?, min_stage?, status?, objectives?} implies a TopicEnd wait and then checks
+        the expected quest change. wait_for_story marks the OStim log before clicking and waits for its scene.
+        On a compatible DLL, the returned topicTicket can also be passed to dialogue_wait."""
+        after_quest = quest_expectations(after_quest)
         if story_version and not wait_for_story:
             raise GameError("story_version needs wait_for_story")
-        if wait and manager.methods and not manager.has_method("Dialogue.waitIdle"):
+        wait_for_topic_end = wait_for_topic_end or after_quest is not None
+        if (wait or wait_for_topic_end) and manager.methods and not manager.has_method("Dialogue.waitIdle"):
             raise GameError(UNAVAILABLE.format("Dialogue.waitIdle"))
+        if wait_for_topic_end and "dialogueTopicEnd" not in manager.subscribed:
+            raise GameError("the DLL does not provide the dialogueTopicEnd event")
+        if wait_for_topic_end and timeout_ms is not None and not 100 <= timeout_ms <= 120000:
+            raise GameError("timeout_ms must be in 100?120000")
         cursor = json.loads(await ostim_wait("mark"))["cursor"] if wait_for_story else None
-        result = await native("Dialogue.select", index=index, text=text)
-        if cursor and result.get("called"):
+        event_cursor = manager.event_total
+        result = await native("Dialogue.select", index=index, text=text, retry_on_disconnect=False)
+        if not result.get("called"):
+            return dumps(result)
+        speaker = (result.get("speaker") or {}).get("refId")
+        ticket = None
+        if speaker and (result.get("topicId") or result.get("infoId")) and "dialogueTopicEnd" in manager.subscribed:
+            ticket = {"session": manager.session_id, "eventCursor": event_cursor, "lineCursor": result.get("cursor"),
+                      "speaker": speaker, "topicId": result.get("topicId"), "infoId": result.get("infoId"),
+                      "ostimCursor": cursor}
+            result["topicTicket"] = ticket
+        if wait_for_topic_end:
+            result["dialogue"] = (await wait_topic(ticket, timeout_ms, skip, after_quest, wait_for_story,
+                                                    story_version, story_timeout_s) if ticket else
+                                  {"ok": False, "reason": "selected-topic-has-no-engine-identity"})
+        elif cursor:
             result["ostim"] = json.loads(await ostim_wait("start", story=wait_for_story, version=story_version,
                                                          since=cursor, timeout_s=story_timeout_s))
-        elif wait and result.get("called"):
+        elif wait:
             result["dialogue"] = await flows.reply_after_select(native, result, skip, timeout_ms)
         return dumps(result)
 
     @mcp.tool()
-    async def dialogue_wait(timeout_ms: int | None = None, skip: bool | None = None, since: int | None = None) -> str:
-        """Wait until the conversation is ready again (Dialogue.waitIdle). Returns status topics (pick one
-        with dialogue_select), idle (open, no topics), submenu (a training/barter/gift menu opened over the
-        dialogue: use that menu, close it, then wait again), closed, or timeout, together with the lines
-        spoken meanwhile [{speaker, role, text}] and the current state. skip=true skips each line as soon as
-        it is captured (fast, and what to use when audio is muted). timeout_ms 100-120000 (default 30000)."""
+    async def dialogue_wait(timeout_ms: int | None = None, skip: bool | None = None, since: int | None = None,
+                            topic_ticket: dict | None = None, after_quest: dict | None = None,
+                            wait_for_story: str | None = None, story_version: str | None = None,
+                            action_timeout_s: float = 30) -> str:
+        """Wait until the conversation is ready again. Pass topic_ticket from dialogue_select to also require
+        engine TopicEnd for the picked INFO. Then optionally check after_quest={quest, stage?, min_stage?,
+        status?, objectives?} or the story from a marked log. skip=true skips captured dialogue audio."""
+        if topic_ticket is not None:
+            return dumps(await wait_topic(topic_ticket, timeout_ms, skip, quest_expectations(after_quest),
+                                          wait_for_story, story_version, action_timeout_s))
+        if after_quest is not None or wait_for_story or story_version:
+            raise GameError("downstream actions need topic_ticket from dialogue_select")
         return dumps(await native("Dialogue.waitIdle", timeoutMs=timeout_ms, skip=skip, since=since))
 
     @mcp.tool()
@@ -748,10 +915,17 @@ def build_server(manager, recorder=None, board=None):
         return dumps(result)
 
     @mcp.tool()
-    async def ui_list_items(menu: str) -> str:
-        """Items shown in an open list menu such as InventoryMenu, MagicMenu, ContainerMenu, BarterMenu,
-        GiftMenu (UI.listItems), each with its index. Open the menu first and let it settle."""
-        return dumps(await native("UI.listItems", menu=menu))
+    async def ui_list_items(menu: str, selection_path: str | None = None) -> str:
+        """Read items and selection in the open Inventory, Container, Barter or Favorites menu.
+        Favorites reports selectionKnown=false if its selectedIndex cannot be read. Use selection_path
+        for a different Favorites movie layout (a Scaleform path from ui_dump)."""
+        return dumps(await native("UI.listItems", menu=menu, selectionPath=selection_path))
+
+    @mcp.tool()
+    async def ui_favorite_item(index: int | None = None, text: str | None = None, favorite: bool = True) -> str:
+        """Set or clear the favorite flag for an item in the open Inventory menu, by index or label.
+        Read ui_list_items after the menu refreshes to confirm the resulting flag."""
+        return dumps(await native("UI.favoriteItem", index=index, text=text, favorite=favorite, retry_on_disconnect=False))
 
     @mcp.tool()
     async def ui_select_item(menu: str, index: int | None = None, text: str | None = None,
@@ -789,35 +963,26 @@ def build_server(manager, recorder=None, board=None):
     @mcp.tool()
     async def dialogue_start(ref_id: str | None = None, wait: bool = False, skip: bool = False,
                              timeout_ms: int | None = None, quest: str | None = None,
-                             topic: str | None = None) -> str:
-        """Activate an NPC by hex ref_id (default nearest living actor). With wait=true, also return the
-        greeting and first topics. With wait=true and skip=true, capture speech and skip the remaining audio.
-        On failure, optional quest and topic substrings show matching records and their passing conditions."""
+                             topic: str | None = None, readiness_timeout_s: float = 5,
+                             max_distance: float | None = None) -> str:
+        """Wait for a loaded, reachable NPC with a settled package, activate, and verify Dialogue Menu
+        ownership. Defaults to the nearest living NPC. wait=true also returns the greeting and first topics.
+        On failure, optional quest and topic substrings report matching records and passing conditions."""
         event_cursor = manager.event_total
-        cursor = None
-        if wait:
-            if manager.methods and not manager.has_method("Dialogue.waitIdle"):
-                raise GameError(UNAVAILABLE.format("Dialogue.waitIdle"))
-            cursor = (await native("Dialogue.state")).get("cursor")
-        result = await native("Dialogue.start", refID=ref_id)
-        if not result.get("opened"):
-            state = await native("Dialogue.state")
-            expected = ref_id or result.get("refId")
-            if state.get("open") and expected and flows.is_speaker(state.get("speaker"), expected, result.get("name")):
-                result.update(opened=True)
-                result.pop("reason", None)
-            else:
-                result.setdefault("reason", "menu-did-not-open" if result.get("activated") else "activation-rejected")
-                result["menuState"] = state
+        if wait and manager.methods and not manager.has_method("Dialogue.waitIdle"):
+            raise GameError(UNAVAILABLE.format("Dialogue.waitIdle"))
+        state = await native("Dialogue.state")
+        result = await flows.open_dialogue(manager, native, ref_id, readiness_timeout_s, max_distance, state)
         if wait and result.get("opened"):
-            result["dialogue"] = await native("Dialogue.waitIdle", timeoutMs=timeout_ms, skip=skip, since=cursor)
+            result["dialogue"] = await native("Dialogue.waitIdle", timeoutMs=timeout_ms, skip=skip, since=state.get("cursor"))
         if not result.get("opened") and (quest or topic) and (ref_id or result.get("refId")):
             try:
-                catalog = await native("Dialogue.topics", refID=ref_id or result["refId"],
-                                       quest=quest, includeGeneric=True, kinds=["player"], limit=300, responses=False)
-                result["matchingTopics"] = [entry for entry in catalog.get("topics", [])
-                                            if not topic or topic.casefold() in (entry.get("text") or "").casefold()][:12]
+                catalog = await modtest.topic_catalog(native, ref_id or result["refId"], topic, quest=quest,
+                                                       includeGeneric=True, kinds=["player"], limit=300, responses=False)
+                result["matchingTopics"] = catalog.get("topics", [])[:12]
                 result["topicCatalogTruncated"] = catalog.get("truncated", False)
+                if catalog.get("topicFilterAfterLimit"):
+                    result["topicFilterAfterLimit"] = True
             except GameError as error:
                 result["topicLookupError"] = str(error)
         events, _ = manager.events_since(event_cursor)
@@ -919,7 +1084,6 @@ def build_server(manager, recorder=None, board=None):
     saves.register(mcp, manager, native)
     profile_tools.register(mcp, native, manager)
     modtest.register(mcp, native, manager, recorder)
-    flows.register(mcp, native, manager)
 
     # ---- movement, camera, navigation, recording ----------------------------------------------
 

@@ -32,6 +32,7 @@ namespace
 
     constexpr const char* dialogueMenu = "Dialogue Menu";
     constexpr auto pollInterval = 50ms;
+    constexpr float dialogueReach = 400.0f;
     // The list must stay selectable this long before waitIdle reports it, so the transition between
     // two lines (when the engine briefly has no current line) is not mistaken for "ready".
     constexpr auto settleTime = 300ms;
@@ -42,6 +43,8 @@ namespace
         int index = 0;
         std::string text;
         bool neverSaid = false;
+        std::string topicId;
+        std::string infoId;
     };
 
     struct Line
@@ -145,7 +148,8 @@ namespace
             int index = 0;
             for (const auto* dialogue : *manager.dialogueList) {
                 if (dialogue) {
-                    topics.push_back({ index, dialogue->topicText.c_str() ? dialogue->topicText.c_str() : "", dialogue->neverSaid });
+                    topics.push_back({ index, dialogue->topicText.c_str() ? dialogue->topicText.c_str() : "", dialogue->neverSaid,
+                        Hex(dialogue->parentTopic), Hex(dialogue->parentTopicInfo) });
                 }
                 ++index;
             }
@@ -174,7 +178,7 @@ namespace
         status.speaking = manager->currentTopicInfo != nullptr && !manager->advanceInProgress;
         status.transition = manager->waitingToAdvance || manager->advanceRequested || manager->advanceInProgress ||
                             manager->currentTopicInfo != nullptr;
-        if (const auto ref = Speaker(*manager).get()) {
+        if (const auto ref = (status.open ? manager->speaker : Speaker(*manager)).get()) {
             status.speaker = Describe(ref.get());
         }
         if (status.open) {
@@ -542,6 +546,44 @@ namespace
         return best;
     }
 
+    RE::TESObjectREFR* DialogueTarget(const Json& params)
+    {
+        if (params.contains("refID")) {
+            return view::RequireRef(params, "refID");
+        }
+        if (const auto target = NearestTalker()) {
+            return target;
+        }
+        throw RpcError(code::notFound, "No living actor is loaded near the player");
+    }
+
+    Json Readiness(RE::TESObjectREFR* target, RE::PlayerCharacter& player, const Json& params)
+    {
+        const auto actor = target->As<RE::Actor>();
+        const auto reach = std::clamp(Optional<float>(params, "maxDistance", dialogueReach), 1.0f, 5000.0f);
+        const auto distance = player.GetPosition().GetDistance(target->GetPosition());
+        const auto loaded = target->Is3DLoaded();
+        const auto disabled = target->IsDisabled() || target->IsDeleted();
+        const auto package = actor && loaded ? actor->GetCurrentPackage() : nullptr;
+        const auto scene = actor && loaded ? actor->GetCurrentScene() : nullptr;
+        const char* reason = nullptr;
+        if (!actor || actor == &player) reason = "not-an-npc";
+        else if (disabled) reason = "actor-disabled";
+        else if (actor->IsDead()) reason = "actor-dead";
+        else if (!loaded) reason = "actor-unloaded";
+        else if (target->GetParentCell() != player.GetParentCell() &&
+                 (!target->GetWorldspace() || target->GetWorldspace() != player.GetWorldspace())) reason = "different-cell";
+        else if (distance > reach) reason = "out-of-reach";
+        else if (scene) reason = "actor-in-scene";
+        else if (actor->IsInCombat()) reason = "actor-in-combat";
+        else if (target->IsActivationBlocked()) reason = "activation-blocked";
+        auto out = Describe(target);
+        out.update(Json{ { "distance", view::Round(distance) }, { "reach", reach }, { "loaded", loaded },
+            { "disabled", disabled }, { "package", Hex(package) }, { "scene", Hex(scene) }, { "ready", !reason } });
+        if (reason) out["reason"] = reason;
+        return out;
+    }
+
     std::chrono::milliseconds Timeout(const Json& params, std::chrono::milliseconds fallback)
     {
         const auto ms = Optional<std::int64_t>(params, "timeoutMs", fallback.count());
@@ -627,7 +669,9 @@ DEVTOOLS_MODULE(MenuDialogue)
             pickedAt = Clock::now();
             pickedSeq = lineSeq;
         }
-        return Json{ { "index", status.topics[pick].index }, { "text", status.topics[pick].text }, { "called", called }, { "cursor", lineSeq } };
+        const auto& topic = status.topics[pick];
+        return Json{ { "index", topic.index }, { "text", topic.text }, { "called", called }, { "cursor", lineSeq },
+            { "speaker", status.speaker }, { "topicId", topic.topicId }, { "infoId", topic.infoId } };
     }, { .thread = Thread::UI });
 
     Register("Dialogue.advance", [](const Json& params) {
@@ -679,37 +723,39 @@ DEVTOOLS_MODULE(MenuDialogue)
         AddWaiter(std::move(waiter));
     }, { .thread = Thread::Any, .timeout = 125s });
 
-    RegisterDeferred("Dialogue.start", [](const Json& params, ReplyPtr reply) {
-        AllowOnly(params, { "refID", "loadEpoch", "wait" });
+    Register("Dialogue.ready", [](const Json& params) {
+        AllowOnly(params, { "refID", "loadEpoch", "maxDistance" });
         RequirePlayable(params);
-        const auto player = RE::PlayerCharacter::GetSingleton();
-        RE::TESObjectREFR* target = nullptr;
-        if (params.contains("refID")) {
-            target = view::RequireRef(params, "refID");
-        } else {
-            target = NearestTalker();
-            if (!target) {
-                throw RpcError(code::notFound, "No living actor is loaded near the player");
-            }
-        }
-        const auto actor = target->As<RE::Actor>();
-        auto out = Describe(target);
-        out["distance"] = view::Round(player->GetPosition().GetDistance(target->GetPosition()));
-        out["loaded"] = target->Is3DLoaded();
-        out["disabled"] = target->IsDisabled() || target->IsDeleted();
+        return Readiness(DialogueTarget(params), view::RequirePlayer(), params);
+    }, { .thread = Thread::Main });
+
+    RegisterDeferred("Dialogue.start", [](const Json& params, ReplyPtr reply) {
+        AllowOnly(params, { "refID", "loadEpoch", "wait", "maxDistance", "timeoutMs" });
+        const auto timeout = std::min(Timeout(params, 3000ms), 5000ms);
+        RequirePlayable(params);
+        auto& player = view::RequirePlayer();
+        const auto target = DialogueTarget(params);
+        auto out = Readiness(target, player, params);
         out["activated"] = false;
         out["opened"] = false;
-        if (!actor || actor->IsDead() || !target->Is3DLoaded() || out["disabled"] == true) {
-            out["reason"] = !actor ? "not-an-actor" : actor->IsDead() ? "actor-dead" :
-                out["disabled"] == true ? "actor-disabled" : "actor-unloaded";
+        if (RequireUI().IsMenuOpen(dialogueMenu)) {
+            const auto manager = RE::MenuTopicManager::GetSingleton();
+            const bool same = manager && manager->speaker.get().get() == target;
+            out["opened"] = same;
+            if (same) out.erase("reason");
+            else out["reason"] = "different-speaker";
+            reply->Ok(std::move(out));
+            return;
+        }
+        if (out["ready"] == false) {
             reply->Ok(std::move(out));
             return;
         }
         const bool wait = Optional(params, "wait", true);
         MarkNow();
-        const bool activated = target->ActivateRef(player, 0, nullptr, 0, false);
+        const bool activated = target->ActivateRef(&player, 0, nullptr, 0, false);
         out["activated"] = activated;
-        if (!wait || !activated) {
+        if (!wait) {
             out["reason"] = activated ? "opening-not-checked" : "activation-rejected";
             reply->Ok(std::move(out));
             return;
@@ -724,8 +770,10 @@ DEVTOOLS_MODULE(MenuDialogue)
                 out["opened"] = body["result"].value("status", "") == "open";
                 out["phase"] = body["result"].value("status", "") == "open" ? "open" : "closed";
                 if (out["opened"] == false) {
-                    const auto& state = body["result"];
-                    out["reason"] = state.value("open", false) ? "different-speaker" : "menu-did-not-open";
+                    const auto& result = body["result"];
+                    const auto state = result.value("state", Json::object());
+                    out["reason"] = state.value("open", false) ? "different-speaker" :
+                        out["activated"] == true ? "menu-did-not-open" : "activation-rejected";
                     out["menuState"] = state;
                 }
                 reply->Ok(std::move(out));
@@ -734,7 +782,7 @@ DEVTOOLS_MODULE(MenuDialogue)
             }
         });
         waiter.began = now;
-        waiter.deadline = now + 3000ms;
+        waiter.deadline = now + timeout;
         AddWaiter(std::move(waiter));
     }, { .thread = Thread::Main, .timeout = 8s });
 }

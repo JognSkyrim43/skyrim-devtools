@@ -21,3 +21,28 @@ For a local host adapter, expose `launch_plan(playtest_mode=None)` returning `pr
 Run one playtest host at a time.
 
 Python tests use fake RPC sessions and local log fixtures. The DLL and in-game checks above are pending a separate build and playtest.
+
+## Playtest 11
+
+Source is `docs/build/playtest-11.md` at `c410e3f` in Guild Overhaul. The changes below are in the DevTools fork.
+
+| Friction | Change and verification |
+| --- | --- |
+| Dialogue activation | `dialogue_start` pins the target reference, checks loaded 3D, reach, cell, combat, scene and activation state, and waits for the AI package to settle. It retries failed activation once and verifies that the engine's Dialogue Menu belongs to that actor. `talk_to` uses the same path on a compatible DLL. Fake RPC tests cover delayed 3D and package changes. **Plugin rebuild pending.** |
+| Silent dialogue completion | `dialogue_select(wait_for_topic_end=true)` waits for the matching engine TopicEnd. `dialogue_wait(topic_ticket=...)` does the same with the ticket returned by selection. Pass `after_quest` with `quest` and an expected stage, status or objectives to check the downstream quest state. Combine `wait_for_topic_end` with `wait_for_story` on selection to verify the actual OStim start from a cursor set before the click. Fake RPC tests cover unrelated INFOs and speakers, a silent reply and a delayed stage update. **Plugin rebuild pending.** |
+| Tutorial popups | `popup_inspect` reads tutorial text from the bounded Scaleform snapshot and reports when the movie cannot be read. `popup_dismiss(kind="tutorial")` closes the tutorial and checks its menu state, even if a message box or another overlay is open. Covered with fake UI responses. The Stamina Low movie needs a live check. |
+| Multi-actor story preflight | `osv_cast_preflight` lists the live OStim VN story versions, their declared roles and pairing or entry-scene actor count, and the full nearby cast returned by OStim VN. Supply `explicit_character_ids` to see missing named roles and count mismatches before using an explicit cast. This inspects the catalogs. OStim VN still resolves the actual eligible cast at start. Set `ostimWebPort` for a forwarded local port; the local MO2 adapter defaults to 8790. Covered with catalog fixtures. |
+| Typed relocation and topic filtering | `actor_relocate` takes an NPC reference and a destination reference, waits for their actual cell and position, and returns readiness. Use a placed marker as an off-player destination. `actor_ready` checks the same conditions without moving anyone. `dialogue_topics(topic=...)` filters topic text and editor ID before the native result limit. Older DLLs fall back to filtering the returned records and identify that limit in the response. **Plugin rebuild pending.** |
+| Console syntax noise | `osv_call` returns typed results for flag, check, start, version, choice and playing. It reads the console result or waits for a matching message in `OStimVN.log`. The OStim console selection rules still apply to check/start. Tested with a flag result adjacent to an engine syntax error. |
+| Favorites | `ui_favorite_item` calls the inventory's favorite API for an entry in the open Inventory menu. `ui_list_items` can report the selected Favorites row when the movie exposes its `selectedIndex`. Supply `selection_path` for layouts that use a different Scaleform path. The stock and SkyUI layouts need live checks. **Plugin rebuild pending.** |
+| Daemon health and compatibility | `game_preflight` reports daemon freshness, host reachability and process state, tool paths, and a runnable PowerShell command form. It compares requested RPCs with a connected DLL. With Skyrim closed, the native RPC list is unknown. An unavailable MCP daemon has to be checked by its caller. |
+| Build collision | The fork's `pc-build` wrapper logs to the actual build directory's `build.log`. An OS-held workspace lock rejects a concurrent build or source extraction before Ninja, and CommonLib also takes a lock for its shared build directory. Sync archives use unique names. Both PowerShell scripts parse; no compilation or deployment was performed. |
+| Startup crash and relaunch | Each internal attempt reruns the host idle/external-process check before launch. Startup crash reports stay in `game_status.startRetries` even when a later attempt fails. The Windows host archives the first crash log per attempt in its evidence directory. The local MO2 adapter's crash log is copied into the same per-attempt layout when its run directory is available. Fake host coverage confirms the first log survives when an external process blocks the next launch. |
+
+Deferred work:
+
+- `osv_story` line navigation and read-only line/portrait state require an OStim VN page and DLL bridge operation. The local `osv_story` adapter currently sends the whole-beat `OSVCall next` command. A one-line action needs to stop at the last line and at choices without taking the beat transition.
+- Named native refusal fixtures require a testing-only entry point in OStim VN's refusal queue. A DevTools message box alone would bypass the queue and could not verify its ordering, generation or delivery.
+- The OStim VN `tools/build.ps1` wrapper from the report and the College release-profile deploy command and installed-file manifest belong to their respective repositories. The fork's build guard covers its own wrapper.
+
+The DevTools plugin rebuild and live checks are pending. Skyrim and MO2 were left untouched. The focused Python suite passed all 50 tests. The full Windows suite was compared with the unchanged branch because the base already has failures, including POSIX-only build tests.

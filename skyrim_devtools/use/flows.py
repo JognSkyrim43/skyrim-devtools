@@ -118,6 +118,97 @@ async def wait_for_arrival(manager, destination, editor_id, timeout_s, target_po
         await asyncio.sleep(min(0.2, remaining))
 
 
+async def actor_readiness(native, ref_id, timeout_s, max_distance=None):
+    """Wait for a ready actor and stable package across multiple UI samples."""
+    timeout_s = max(0, min(timeout_s, 30))
+    deadline = time.monotonic() + timeout_s
+    ready_since = None
+    package = None
+    while True:
+        state = await native("Dialogue.ready", refID=ref_id, maxDistance=max_distance)
+        ref_id = state.get("refId") or ref_id  # Pin a nearest-actor lookup to its first result.
+        now = time.monotonic()
+        if state.get("ready"):
+            if ready_since is None or package != state.get("package"):
+                ready_since = now
+            if timeout_s == 0 or now - ready_since >= 0.3:
+                return state
+        else:
+            ready_since = None
+            if state.get("reason") in {"not-an-npc", "actor-disabled", "actor-dead"}:
+                return state
+        package = state.get("package")
+        if now >= deadline:
+            return {**state, "ready": False, "reason": state.get("reason", "package-not-settled")}
+        await asyncio.sleep(min(0.15, deadline - now))
+
+
+async def open_dialogue(manager, native, ref_id, ready_timeout_s=5, max_distance=None, initial_state=None):
+    """Pin the actor, verify actual menu ownership, and retry transient activation failures once."""
+    modern = manager.has_method("Dialogue.ready")
+    state = initial_state if initial_state is not None else await native("Dialogue.state")
+    if state.get("open"):
+        speaker = state.get("speaker") or {}
+        opened = ref_id is None or is_speaker(speaker, ref_id, None)
+        return {"opened": opened, "activated": False, "menuState": state, "refId": ref_id,
+                **({} if opened else {"reason": "different-speaker"})}
+    result = {}
+    for attempt in range(2 if modern else 1):
+        if modern:
+            ready = await actor_readiness(native, ref_id, ready_timeout_s, max_distance)
+            ref_id = ready.get("refId") or ref_id
+            if not ready.get("ready"):
+                return {**ready, "opened": False, "activated": False, "activationAttempts": attempt}
+            options = {"maxDistance": max_distance}
+        else:
+            options = {}
+        result = await native("Dialogue.start", refID=ref_id, retry_on_disconnect=False, **options)
+        result["activationAttempts"] = attempt + 1
+        if result.get("opened"):
+            return result
+        state = await native("Dialogue.state")
+        expected = ref_id or result.get("refId")
+        if state.get("open"):
+            result["opened"] = bool(expected and is_speaker(state.get("speaker"), expected, None))
+            if result["opened"]:
+                result.pop("reason", None)
+            else:
+                result["reason"] = "different-speaker"
+            break
+        if result.get("reason") not in ("activation-rejected", "menu-did-not-open"):
+            break
+    if not result.get("opened"):
+        result.setdefault("reason", "menu-did-not-open" if result.get("activated") else "activation-rejected")
+        result["menuState"] = state
+    return result
+
+
+async def wait_for_topic_end(manager, ticket, deadline):
+    """Match the engine notification to this click, including silent INFOs with no subtitle."""
+    cursor = ticket["eventCursor"]
+    while True:
+        if ticket["session"] != manager.session_id:
+            return {"ok": False, "reason": "session-changed"}
+        events, lost = manager.events_since(cursor)
+        cursor = manager.event_total
+        if lost:
+            return {"ok": False, "reason": "event-history-lost", "lost": lost}
+        for event in events:
+            if event["type"] == "loadGame":
+                return {"ok": False, "reason": "save-loaded"}
+            if event["type"] != "dialogueTopicEnd":
+                continue
+            data = event["data"]
+            if ((ticket.get("infoId") and ticket["infoId"] == data.get("infoId") or
+                 ticket.get("topicId") and ticket["topicId"] == data.get("topicId")) and
+                    (data.get("speaker") or {}).get("id") == ticket["speaker"]):
+                return {"ok": True, **data}
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {"ok": False, "reason": "topic-end-timeout"}
+        await asyncio.sleep(min(0.1, remaining))
+
+
 async def reply_after_select(native, picked, skip, timeout_ms=None, start_timeout=6.0):
     """Dialogue.waitIdle for the reply to a topic just picked. Right after the click the menu can still look
     settled (selectable for 300 ms before it), so waitIdle alone may answer at once with no lines. Wait until
@@ -177,13 +268,15 @@ def register(mcp, native, manager):
                 result["approached"] = True
                 if not await snapshot_ready(15):
                     return dumps({**result, "ok": False, "error": "the world was not playable after moving to the NPC"})
-            # Right after a move the NPC can take the activation without opening the menu; try again shortly.
-            for attempt in range(START_ATTEMPTS):
-                if attempt:
-                    await asyncio.sleep(0.5)
-                started = await native("Dialogue.start", refID=ref_id)
-                if started.get("opened"):
-                    break
+            if manager.has_method("Dialogue.ready"):
+                started = await open_dialogue(manager, native, ref_id)
+            else:
+                for attempt in range(START_ATTEMPTS):
+                    if attempt:
+                        await asyncio.sleep(0.5)
+                    started = await native("Dialogue.start", refID=ref_id, retry_on_disconnect=False)
+                    if started.get("opened"):
+                        break
             if not started.get("opened"):
                 return dumps({**result, "ok": False, "error": "the conversation did not open", "start": started})
             state = await native("Dialogue.waitIdle", timeoutMs=timeout_ms, skip=skip, since=state.get("cursor"))
@@ -242,3 +335,5 @@ def register(mcp, native, manager):
                       quest={k: state.get(k) for k in ("editorID", "formID", "name", "stage", "status", "finished")},
                       objectives=shown)
         return dumps(result)
+
+    return quest_check

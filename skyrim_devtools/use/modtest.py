@@ -407,6 +407,21 @@ class CoverageSession:
             self.forward_once()
 
 
+async def topic_catalog(native, ref_id, topic=None, **params):
+    try:
+        return await native("Dialogue.topics", refID=ref_id, topic=topic, **params)
+    except GameError as error:
+        if not topic or error.rpc_code != -32602 or "Unexpected parameter 'topic'" not in str(error):
+            raise
+        # Older DLLs can only filter the records they returned, after their native limit.
+        catalog = await native("Dialogue.topics", refID=ref_id, **params)
+        term = topic.casefold()
+        catalog["topics"] = [entry for entry in catalog.get("topics", [])
+                             if any(term in (entry.get(key) or "").casefold() for key in ("text", "editorID"))]
+        catalog["topicFilterAfterLimit"] = True
+        return catalog
+
+
 def register(mcp, native, manager, recorder):
     coverage = CoverageSession(recorder, manager)
     out_dir = Path(os.environ.get("SKYRIM_USE_COVERAGE_DIR") or recorder.directory.parent / "coverage")
@@ -414,16 +429,17 @@ def register(mcp, native, manager, recorder):
     @mcp.tool()
     async def dialogue_topics(npc: str, include_generic: bool = False, only_passing: bool = False,
                               plugins: list[str] | None = None, quest: str | None = None,
-                              kinds: list[str] | None = None, limit: int = 60, responses: bool = True) -> str:
+                              kinds: list[str] | None = None, limit: int = 60, responses: bool = True,
+                              topic: str | None = None) -> str:
         """Every dialogue topic and info an NPC could say or offer, from the quest/topic/info records (Dialogue.topics).
         `npc` is a reference id or part of the name of a loaded actor. Each topic: text, kind (player, scene,
         combat, favors, detection, service, misc), owning quest (editorID, plugin, running) and infos with
         formID, plugin, `passes` (the engine evaluated the quest and info conditions against this NPC and the
         player; `failing` lists the condition function indexes that were false), `said` (the info was
         spoken before) and the first response line. Lines addressed to other NPCs are left out; include_generic=true
-        adds lines with no speaker condition. Filter with plugins (mod names), quest (substring) and kinds."""
+        adds lines with no speaker condition. Filter with plugins (mod names), quest (substring), topic (text/editor ID substring) and kinds."""
         ref_id, name = await resolve_npc(native, npc)
-        result = await native("Dialogue.topics", refID=ref_id, includeGeneric=include_generic, onlyPassing=only_passing,
+        result = await topic_catalog(native, ref_id, topic, includeGeneric=include_generic, onlyPassing=only_passing,
                               plugins=plugins, quest=quest, kinds=kinds, limit=limit, responses=responses)
         result["resolvedName"] = name
         return dumps(result)

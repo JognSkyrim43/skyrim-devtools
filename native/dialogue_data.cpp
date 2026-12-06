@@ -116,7 +116,7 @@ namespace
 
     Json Topics(const Json& params)
     {
-        AllowOnly(params, { "refID", "includeGeneric", "onlyPassing", "plugins", "quest", "kinds", "limit", "responses" });
+        AllowOnly(params, { "refID", "includeGeneric", "onlyPassing", "plugins", "quest", "topic", "kinds", "limit", "responses" });
         const auto ref = RequireRef(params, "refID");
         const auto speaker = ref->As<RE::Actor>();
         if (!speaker) {
@@ -132,6 +132,7 @@ namespace
         const bool responses = Optional<bool>(params, "responses", true);
         const auto filter = modtest::PluginFilter::From(Optional<std::vector<std::string>>(params, "plugins", {}));
         const auto questFilter = modtest::Lower(Optional<std::string>(params, "quest", ""));
+        const auto topicFilter = modtest::Lower(Optional<std::string>(params, "topic", ""));
         std::set<std::string> kinds;
         for (const auto& kind : Optional<std::vector<std::string>>(params, "kinds", {})) {
             kinds.insert(modtest::Lower(kind));
@@ -143,6 +144,10 @@ namespace
         std::size_t topicTotal = 0, infoTotal = 0, passingTotal = 0, saidTotal = 0, scanned = 0, textBudget = 600;
         for (const auto topic : handler->GetFormArray<RE::TESTopic>()) {
             if (!topic || !topic->ownerQuest || !topic->topicInfos) {
+                continue;
+            }
+            if (!topicFilter.empty() && modtest::Lower(topic->GetFullName() ? topic->GetFullName() : "").find(topicFilter) == std::string::npos &&
+                modtest::Lower(topic->GetFormEditorID() ? topic->GetFormEditorID() : "").find(topicFilter) == std::string::npos) {
                 continue;
             }
             const auto type = topic->data.type.get();

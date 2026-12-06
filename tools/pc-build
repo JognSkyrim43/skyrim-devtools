@@ -30,6 +30,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from uuid import uuid4
 
 REPO = Path(__file__).resolve().parent.parent
 REMOTE_ROOT = r".local\skyrim-devtools"
@@ -117,6 +118,7 @@ def sync(host, name, full):
     changed = [f for f, digest in current.items() if previous.get(f) != digest]
     removed = [f for f in previous if f not in current]
     if changed or removed or full or not previous:
+        sync_id = uuid4().hex
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "src.tar"
             manifest = Path(tmp) / "removed.txt"
@@ -130,9 +132,9 @@ def sync(host, name, full):
                     header.write_text(stamp)
                     tar.add(header, arcname="build_id.h")
                 tar.add(manifest, arcname="removed.txt")
-            host.put(archive, rf"{REMOTE_ROOT}\pc-build-{name}.tar")
+            host.put(archive, rf"{REMOTE_ROOT}\pc-build-{name}-{sync_id}.tar")
         wipe = " -Wipe" if (full or not previous) else ""
-        code = run_remote(host, f"-Action sync -Name {name}{wipe}")
+        code = run_remote(host, f"-Action sync -Name {name} -SyncId {sync_id}{wipe}")
         if code:
             fail("remote extract failed")
     state_file.parent.mkdir(exist_ok=True)

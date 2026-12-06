@@ -28,6 +28,7 @@ namespace
         std::string category;
         RE::TESForm* form = nullptr;
         RE::TESBoundObject* object = nullptr;
+        RE::InventoryEntryData* inventoryEntry = nullptr;
         RE::ExtraDataList* extra = nullptr;
         RE::TESObjectREFR* owner = nullptr;
         std::int32_t value = 0;
@@ -127,7 +128,8 @@ namespace
                 continue;
             }
             auto& data = const_cast<RE::ItemList::Item*>(item)->data;
-            const auto* desc = data.objDesc;
+            auto* desc = data.objDesc;
+            row.inventoryEntry = desc;
             row.object = desc ? desc->object : nullptr;
             row.form = row.object;
             const auto* name = data.GetName();
@@ -268,9 +270,24 @@ namespace
 DEVTOOLS_MODULE(MenuItems)
 {
     Register("UI.listItems", [](const Json& params) {
-        AllowOnly(params, { "menu" });
+        AllowOnly(params, { "menu", "selectionPath" });
         const auto menuName = Require<std::string>(params, "menu");
-        const auto rows = Rows(RequireSource(menuName));
+        const auto source = RequireSource(menuName);
+        auto rows = Rows(source);
+        bool selectionKnown = !source.favorites;
+        if (source.favorites) {
+            const auto view = menu::RequireMovie(menuName);
+            const auto path = Optional<std::string>(params, "selectionPath", "_root.Menu_mc.ItemList_mc.selectedIndex");
+            RE::GFxValue value;
+            if (menu::Resolve(*view, path, value) && value.IsNumber()) {
+                const auto index = value.GetNumber();
+                selectionKnown = index == -1;
+                for (auto& row : rows) {
+                    row.selected = index == row.index;
+                    selectionKnown = selectionKnown || row.selected;
+                }
+            }
+        }
         auto items = Json::array();
         int selected = -1;
         for (const auto& row : rows) {
@@ -279,7 +296,30 @@ DEVTOOLS_MODULE(MenuItems)
                 selected = row.index;
             }
         }
-        return Json{ { "menu", menuName }, { "count", rows.size() }, { "selectedIndex", selected }, { "items", items } };
+        return Json{ { "menu", menuName }, { "count", rows.size() }, { "selectedIndex", selected },
+            { "selectionKnown", selectionKnown }, { "items", items } };
+    }, { .thread = Thread::UI });
+
+    Register("UI.favoriteItem", [](const Json& params) {
+        AllowOnly(params, { "index", "text", "favorite" });
+        const auto rows = Rows(RequireSource(std::string(RE::InventoryMenu::MENU_NAME)));
+        const auto& row = Pick(params, rows);
+        const auto favorite = Optional(params, "favorite", true);
+        const auto player = RE::PlayerCharacter::GetSingleton();
+        const auto inventory = player ? player->GetInventoryChanges() : nullptr;
+        if (!inventory || !row.inventoryEntry || !row.object) {
+            throw RpcError(code::notReady, "This inventory entry is not available to favorite");
+        }
+        if (favorite == row.favorited) {
+            return Json{ { "item", Describe(row) }, { "requestedFavorite", favorite }, { "requestedChange", false } };
+        }
+        if (favorite) {
+            inventory->SetFavorite(row.inventoryEntry, row.extra);
+        } else {
+            inventory->RemoveFavorite(row.inventoryEntry, row.extra);
+        }
+        RE::SendUIMessage::SendInventoryUpdateMessage(player, row.object);
+        return Json{ { "item", Describe(row) }, { "requestedFavorite", favorite }, { "requestedChange", true } };
     }, { .thread = Thread::UI });
 
     // The list the player sees is rebuilt by the menu's own update after the inventory changes, a frame or

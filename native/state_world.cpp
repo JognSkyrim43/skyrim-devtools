@@ -119,6 +119,22 @@ DEVTOOLS_MODULE(StateWorld)
         return out;
     }, { .thread = Thread::Main });
 
+    Register("Actor.moveTo", [](const Json& params) {
+        AllowOnly(params, { "refID", "destinationID", "loadEpoch" });
+        RequirePlayable(params);
+        const auto ref = RequireRef(params, "refID");
+        const auto actor = ref->As<RE::Actor>();
+        const auto destination = RequireRef(params, "destinationID");
+        if (!actor || actor->IsPlayerRef() || actor->IsDead() || actor->IsDeleted() || actor->IsDisabled() ||
+            actor->GetCurrentScene() || actor == destination || !destination->GetParentCell() || destination->IsDeleted()) {
+            throw RpcError(code::invalidParams, "Need a living, enabled NPC outside scenes and a distinct placed destination");
+        }
+        Json out{ { "refID", Hex(actor->GetFormID()) }, { "destinationID", Hex(destination->GetFormID()) },
+            { "cell", DescribeCell(destination->GetParentCell()) }, { "pos", Vec3(destination->GetPosition()) } };
+        actor->MoveTo(destination);
+        return out;
+    }, { .thread = Thread::Main });
+
     Register("Global.get", [](const Json& params) {
         AllowOnly(params, { "formID", "editorID" });
         const auto global = RequireGlobal(params);

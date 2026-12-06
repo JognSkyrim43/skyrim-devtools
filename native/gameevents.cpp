@@ -156,6 +156,14 @@ namespace
         Watch(holder->GetEventSource<RE::TESQuestStageEvent>(), "questStage", [](const RE::TESQuestStageEvent& e) {
             return Json{ { "quest", Form(e.formID) }, { "stage", e.stage } };
         });
+        Watch(holder->GetEventSource<RE::TESTopicInfoEvent>(), "dialogueTopicEnd", [](const RE::TESTopicInfoEvent& e) {
+            if (e.type.get() != RE::TESTopicInfoEvent::TopicInfoEventType::kTopicEnd) {
+                return Json(nullptr);
+            }
+            const auto info = RE::TESForm::LookupByID<RE::TESTopicInfo>(e.topicInfoFormID);
+            return Json{ { "speaker", Ref(e.speakerRef.get()) }, { "infoId", Hex(e.topicInfoFormID) },
+                { "topicId", info && info->parentTopic ? Hex(info->parentTopic->GetFormID()) : "" } };
+        });
         Watch(holder->GetEventSource<RE::TESActivateEvent>(), "activate", [](const RE::TESActivateEvent& e) {
             return Json{ { "activator", Ref(e.actionRef.get()) }, { "target", Ref(e.objectActivated.get()) } };
         });
@@ -187,6 +195,7 @@ DEVTOOLS_MODULE(GameEvents)
         { "hit", "A hit landed: {aggressor, target, source, projectile, flags: power|sneak|bash|blocked}" },
         { "containerChanged", "An item moved between containers: {item, count, from, to}; player-involved only by default" },
         { "questStage", "A quest stage was set: {quest, stage}" },
+        { "dialogueTopicEnd", "The engine ended a dialogue topic INFO: {speaker, infoId, topicId}" },
         { "activate", "A reference was activated: {activator, target}" },
         { "equip", "An actor equipped or unequipped an item: {actor, item, equipped}" },
         { "levelUp", "The player gained a level: {level}" },

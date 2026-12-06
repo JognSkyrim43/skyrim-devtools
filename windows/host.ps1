@@ -401,13 +401,24 @@ function Get-CrashEvents($Since) {
     }
 }
 
-function Get-CrashLogs($Since, $Count) {
+function Get-CrashLogs($Since, $Count, $Archive) {
     # CrashLogger writes crash-<time>.log into the profile's SKSE folder (the isolated profile, not Documents).
     $dir = Join-Path $profile 'SKSE'
     if (!(Test-Path -LiteralPath $dir)) { return @() }
-    $files = Get-ChildItem -LiteralPath $dir -File -Filter 'crash-*.log' | Sort-Object LastWriteTime -Descending
+    $files = Get-ChildItem -LiteralPath $dir -File -Filter 'crash-*.log'
     if ($Since) { $files = $files | Where-Object { $_.LastWriteTime -ge $Since } }
-    foreach ($file in ($files | Select-Object -First $Count)) { Read-CrashLog $file }
+    # Preserve the first log from this attempt before a retry can replace it.
+    $files = $files | Sort-Object LastWriteTime -Descending:(-not $Archive)
+    foreach ($file in ($files | Select-Object -First $Count)) {
+        $summary = Read-CrashLog $file
+        if ($Archive) {
+            try {
+                Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $Archive $file.Name) -ErrorAction Stop
+                $summary.archivedAs = "evidence/$($file.Name)"
+            } catch { }
+        }
+        $summary
+    }
 }
 
 function Read-CrashLog($File) {
@@ -450,7 +461,7 @@ function Save-Evidence($Run, $Phase, $Reason, $ExitCode, $Started, $Hung) {
         phase = $Phase; reason = $Reason; exitCode = $ExitCode; hung = $Hung
         exitCodeHex = if ($null -ne $ExitCode) { '0x{0:X8}' -f [uint32] ([BitConverter]::ToUInt32([BitConverter]::GetBytes([int] $ExitCode), 0)) } else { $null }
         crashEvents = @(if ($Started) { Get-CrashEvents $Started })
-        crashLogs = @(if ($Started) { Get-CrashLogs $Started.AddSeconds(-5) 3 })
+        crashLogs = @(if ($Started) { Get-CrashLogs $Started 3 $evidence })
         files = @(Get-ChildItem -LiteralPath $evidence -File | ForEach-Object Name)
     }
     Write-Json $summary (Join-Path $evidence 'evidence.json')

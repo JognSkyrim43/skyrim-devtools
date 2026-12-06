@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from skyrim_devtools.use import flows
 from skyrim_devtools.use.manager import GameError, GameManager
@@ -773,6 +774,156 @@ class UseTests(unittest.TestCase):
             self.assertEqual(len(started["startRetries"]), 1)
             self.assertEqual(started["startRetries"][0]["exitCode"], 1)
             await h.text("game_stop")
+        run(scenario())
+
+    def test_next_attempt_checks_external_processes_and_preserves_initial_crash(self):
+        async def scenario():
+            h = Harness()
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                run_dir = root / SESSION
+                run_dir.mkdir()
+                original = root / "crash-first.log"
+                original.write_text("first crash")
+                h.host.cfg = {"crashDir": root, "runsDir": root}
+                checks = []
+
+                async def idle():
+                    checks.append("idle")
+                    if len(checks) == 2:
+                        raise TimeoutError("another Skyrim process is running")
+
+                async def dies(session_id):
+                    h.host.status = {"phase": "crashed", "evidence": "evidence"}
+                    h.host.crash_logs = [{"name": original.name, "exception": "early failure"}]
+                    raise OSError("closed")
+
+                h.host.wait_idle = idle
+                h.host.wait_ready = dies
+                with self.assertRaisesRegex(GameError, "another Skyrim process"):
+                    await h.manager.start()
+                status = await h.manager.status()
+                self.assertEqual(h.host.commands.count(("start", "headless")), 1)
+                crash = status["startRetries"][0]["log"]
+                self.assertEqual((run_dir / crash["archivedAs"]).read_text(), "first crash")
+        run(scenario())
+
+    def test_dialogue_start_waits_for_3d_and_stable_package_and_retries(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start")
+            h.manager.methods["Dialogue.ready"] = {}
+            socket = h.sockets[0]
+            actor = "00000ABC"
+            socket.results["Dialogue.ready"] = [{"refId": actor, "ready": False, "reason": "actor-unloaded"},
+                {"refId": actor, "ready": True, "package": "travel"},
+                {"refId": actor, "ready": True, "package": "idle"}]
+            socket.results["Dialogue.state"] = {"open": False}
+            socket.results["Dialogue.start"] = [{"opened": False, "reason": "activation-rejected"}, {"opened": True}]
+            result = json.loads(await h.text("dialogue_start"))
+            self.assertTrue(result["opened"])
+            self.assertEqual(result["activationAttempts"], 2)
+            relevant = [(name, args) for name, args in socket.calls if name in {"Dialogue.ready", "Dialogue.start"}]
+            first_activation = next(i for i, (name, _) in enumerate(relevant) if name == "Dialogue.start")
+            self.assertGreaterEqual(first_activation, 4)
+            self.assertEqual(relevant[first_activation][1]["refID"], actor)
+            await h.manager.stop()
+        run(scenario())
+
+    def test_dialogue_wait_correlates_silent_topic_end_then_polls_quest(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start")
+            socket = h.sockets[0]
+            h.manager.subscribed.append("dialogueTopicEnd")
+            h.manager.methods["Quest.get"] = {}
+            socket.results["Dialogue.select"] = {"called": True, "speaker": {"refId": "ABC"},
+                                                 "cursor": 4, "topicId": "DEF", "infoId": "123"}
+            socket.results["Dialogue.waitIdle"] = {"status": "topics", "lines": []}
+            socket.results["Quest.get"] = [{"stage": 10}, {"stage": 20}]
+            selection = json.loads(await h.text("dialogue_select", index=0))
+            ticket = selection["topicTicket"]
+            h.manager._on_event({"type": "dialogueTopicEnd", "data": {"speaker": {"id": "BAD"}, "infoId": "123"}})
+            h.manager._on_event({"type": "dialogueTopicEnd", "data": {"speaker": {"id": "ABC"}, "infoId": "321"}})
+            missed = json.loads(await h.text("dialogue_wait", topic_ticket=ticket, timeout_ms=100))
+            self.assertEqual(missed["topicEnd"]["reason"], "topic-end-timeout")
+            h.manager._on_event({"type": "dialogueTopicEnd", "data": {"speaker": {"id": "ABC"}, "infoId": "123"}})
+            result = json.loads(await h.text("dialogue_wait", topic_ticket=ticket, timeout_ms=1000,
+                                              after_quest={"quest": "TestQuest", "stage": 20}))
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["lines"], [])
+            self.assertEqual(result["questAction"]["quest"]["stage"], 20)
+            await h.manager.stop()
+        run(scenario())
+
+    def test_popup_reads_tutorial_text_and_dismisses_only_that_menu(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start")
+            socket = h.sockets[0]
+            h.manager.methods.update({"UI.messageBox": {}, "UI.dump": {}})
+            socket.results["UI.messageBox"] = {"open": True}
+            tutorial = {"name": "Tutorial Menu", "open": True}
+            box = {"name": "MessageBoxMenu", "open": True}
+            socket.results["UI.listMenus"] = [[tutorial, box], [tutorial, box], [box]]
+            socket.results["UI.dump"] = {"value": {"Title": {"text": "Stamina Low"},
+                "Unused": {"text": "Hidden", "_visible": False}}}
+            inspect = json.loads(await h.text("popup_inspect"))
+            self.assertEqual(inspect["tutorial"]["text"], ["Stamina Low"])
+            result = json.loads(await h.text("popup_dismiss", kind="tutorial"))
+            self.assertTrue(result["ok"])
+            self.assertIn(("UI.closeMenu", {"name": "Tutorial Menu", "wait": True}), socket.calls)
+            self.assertNotIn("UI.messageBoxDismiss", [name for name, _ in socket.calls])
+            await h.manager.stop()
+        run(scenario())
+
+    def test_osv_call_and_cast_preflight_return_structured_results(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start")
+            socket = h.sockets[0]
+            socket.results["Console.execute"] = {"lines": ["Syntax error", "OSVCall: flag exam = -1"]}
+            self.assertEqual(json.loads(await h.text("osv_call", operation="flag", key="exam"))["value"], -1)
+            scripts = {"exam": {"pairing": "MFM", "cast": {"player": {}, "guest": {"id": "Onmund"},
+                       "teacher": {"id": "Faralda"}}}, "other": {"cast": {}}}
+            actors = [{"id": "player"}, {"id": "onmund"}, {"id": "faralda"}, {"id": "unrelated"}]
+            h.manager.config["ostimWebPort"] = 8790
+            with patch("skyrim_devtools.use.ostim.web_read", side_effect=lambda port, path:
+                       scripts if path == "scripts" else actors):
+                result = json.loads(await h.text("osv_cast_preflight", story="exam", explicit_character_ids=["Onmund"]))
+            self.assertEqual(result["discoveredCast"], actors)
+            version = result["versions"][0]
+            self.assertEqual(version["actorCount"], 3)
+            self.assertEqual(version["missingNearby"], [])
+            self.assertEqual([role["role"] for role in version["missingFromExplicitCast"]], ["teacher"])
+            self.assertFalse(version["explicitCountMatches"])
+            await h.manager.stop()
+        run(scenario())
+
+    def test_preflight_reports_missing_live_methods(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start")
+            with patch("skyrim_devtools.use.server.daemon_state", return_value={"stale": False}):
+                result = json.loads(await h.text("game_preflight", required_methods=["Dialogue.start", "Dialogue.ready"]))
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["missingRequiredMethods"], ["Dialogue.ready"])
+            self.assertIn("powershell", result["tools"])
+            await h.manager.stop()
+        run(scenario())
+
+    def test_dialogue_topic_filter_is_applied_before_native_limit(self):
+        async def scenario():
+            h = Harness()
+            await h.text("game_start")
+            socket = h.sockets[0]
+            h.manager.methods["Dialogue.topics"] = {}
+            socket.results["Dialogue.topics"] = {"topics": [{"text": "That will do."}]}
+            result = json.loads(await h.text("dialogue_topics", npc="00000ABC", topic="will", limit=1))
+            self.assertEqual(result["topics"], [{"text": "That will do."}])
+            params = next(params for name, params in socket.calls if name == "Dialogue.topics")
+            self.assertEqual((params["topic"], params["limit"]), ("will", 1))
+            await h.manager.stop()
         run(scenario())
 
     def test_vanity_camera_is_switched_off_at_start(self):

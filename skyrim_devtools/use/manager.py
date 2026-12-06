@@ -10,6 +10,7 @@ from collections import deque
 import contextlib
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import time
 
@@ -127,6 +128,7 @@ class GameManager:
         self.methods = {}
         self.mode = None
         self.crash = None
+        self.start_retries = []
         self.keepalive_task = None
         self.events = deque(maxlen=EVENT_BUFFER)
         self.event_total = 0
@@ -215,6 +217,7 @@ class GameManager:
             while True:
                 await self._teardown()
                 self.reset()
+                self.start_retries = retries
                 self.phase = "starting"
                 self.mode = "headless" if headless else "windowed"
                 self.launch = plan
@@ -228,11 +231,12 @@ class GameManager:
                         await self._release_game()
                         continue
                     early = await self._died_early(error)
-                    if early and early_deaths < START_RETRIES:
-                        early_deaths += 1
+                    if early:
                         retries.append(early)
-                        await self._close_link()
-                        continue
+                        if early_deaths < START_RETRIES:
+                            early_deaths += 1
+                            await self._close_link()
+                            continue
                     await self._abort(error)
                     if isinstance(error, (GameError, asyncio.CancelledError)):
                         raise
@@ -240,8 +244,6 @@ class GameManager:
             result = await self._status_locked(note="game started")
             if loaded is not None:
                 result["loadedSave"] = loaded
-            if retries:
-                result["startRetries"] = retries
             return result
 
     async def _died_early(self, error):
@@ -261,7 +263,29 @@ class GameManager:
         self.crash = {"hostPhase": "crashed", "reason": status.get("reason"), "exitCode": status.get("exitCode")}
         await self._attach_crash_log(status)
         crash, self.crash = self.crash, None
+        log = crash.get("log")
+        if log and not log.get("archivedAs"):
+            await self._archive_local_crash(log)
         return crash
+
+    async def _archive_local_crash(self, log):
+        """Preserve the local adapter's full crash log in this attempt's existing run directory."""
+        config = getattr(self.host, "cfg", {})
+        source_dir, runs_dir = config.get("crashDir"), config.get("runsDir")
+        filename = log.get("file")
+        if not (source_dir and runs_dir and filename and re.fullmatch(r"crash-[A-Za-z0-9_.-]+\.log", filename)):
+            return
+        run = Path(runs_dir) / self.session_id
+        if not run.is_dir():
+            return
+        evidence = run / "evidence"
+        try:
+            evidence.mkdir(exist_ok=True)
+            await asyncio.to_thread(shutil.copyfile, Path(source_dir) / filename, evidence / filename)
+        except OSError as error:
+            log["archiveError"] = str(error)
+        else:
+            log["archivedAs"] = f"evidence/{filename}"
 
     async def _release_game(self):
         """Stop the hung game and wait until its process and files are released, so the relaunch is clean."""
@@ -273,9 +297,10 @@ class GameManager:
             await self.host.wait_idle()
 
     async def _launch(self, save):
-        with contextlib.suppress(Exception):
-            # the previous game may still be exiting; an older host script has no idle action
-            await self.host.wait_idle()
+        wait_idle = getattr(self.host, "wait_idle", None)
+        if wait_idle is not None:
+            # Each attempt rechecks the external process and lease state before launch.
+            await wait_idle()
         try:
             await require_active_logon(self.host)
         except LogonInactive as error:
@@ -464,8 +489,11 @@ class GameManager:
         except Exception:
             return
         if log:
+            self.crash["sessionId"] = self.session_id
             exception = (log.get("exception") or "").split("\t")[0]
             self.crash["log"] = {"file": log.get("name"), "exception": exception, "topFrames": log.get("topFrames", [])}
+            if log.get("archivedAs"):
+                self.crash["log"]["archivedAs"] = log["archivedAs"]
 
     async def _close_link(self):
         session, self.session = self.session, None
@@ -592,6 +620,8 @@ class GameManager:
             result["launch"] = self.launch
         if self.crash:
             result["crash"] = self.crash
+        if self.start_retries:
+            result["startRetries"] = self.start_retries
         if self.alive:
             result["info"] = {key: self.info.get(key) for key in
                               ("protocol", "dataLoaded", "loadEpoch", "headless", "capabilities") if key in self.info}
