@@ -37,19 +37,30 @@ DEVTOOLS_MODULE(VnOverlay)
     });
 
     RegisterDeferred("VN.overlay", [](const Json& params, ReplyPtr reply) {
-        AllowOnly(params, { "action", "text" });
+        AllowOnly(params, { "action", "text", "ordinal" });
         const auto action = Optional<std::string>(params, "action", "read");
         const auto text = Optional<std::string>(params, "text", "");
         if ((action != "read" && action != "pick" && action != "forward") ||
             (action == "pick" && (text.empty() || text.size() > 4096))) {
             throw RpcError(code::invalidParams, "Use read, forward, or pick with the full visible choice text");
         }
+        auto payload = Json{ { "action", action } };
+        if (action == "pick") {
+            payload["text"] = text;
+            if (const auto ordinal = params.find("ordinal"); ordinal != params.end()) {
+                if (!ordinal->is_number_unsigned() || *ordinal == 0 || ordinal->get<std::uint64_t>() > UINT32_MAX) {
+                    throw RpcError(code::invalidParams, "ordinal is a positive one-based choice occurrence");
+                }
+                payload["ordinal"] = *ordinal;
+            }
+        }
         if (pending && !pending->Done()) {
             throw RpcError(code::busy, "The overlay has a request pending");
         }
         pendingID = ++sequence;
         pending = std::move(reply);
-        auto request = Json{ { "request", pendingID }, { "action", action }, { "text", text } }.dump();
+        payload["request"] = pendingID;
+        auto request = payload.dump();
         if (!SKSE::GetMessagingInterface()->Dispatch(requestType, request.data(),
                  static_cast<std::uint32_t>(request.size()), "OStimVN")) {
             auto failed = std::exchange(pending, {});

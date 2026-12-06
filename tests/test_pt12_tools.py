@@ -278,6 +278,14 @@ class PlaytestTools(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hud["cursor"]["seq"], 21)
         self.assertIn(("UI.hudHistory", {"mark": False, "since": 20, "limit": 50}), self.socket.calls)
 
+    async def test_vn_pick_passes_the_optional_occurrence(self):
+        self.methods("VN.overlay")
+        self.socket.results["VN.overlay"] = {"ok": True, "choice": "Stay", "ordinal": 2}
+        await self.harness.text("vn_pick", text="Stay")
+        await self.harness.text("vn_pick", text="Stay", ordinal=2)
+        self.assertIn(("VN.overlay", {"action": "pick", "text": "Stay"}), self.socket.calls)
+        self.assertIn(("VN.overlay", {"action": "pick", "text": "Stay", "ordinal": 2}), self.socket.calls)
+
     async def test_sleep_walks_into_the_requested_cell_and_lists_unusable_beds(self):
         self.methods("Sleep.beds", "Sleep.activate", "Nav.goto", "Nav.status", "Nav.cancel")
         self.socket.results.update({

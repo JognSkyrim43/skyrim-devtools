@@ -147,7 +147,7 @@ class VanillaRouteTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(vanilla.flows, "wait_for_arrival", new_callable=AsyncMock) as arrival, \
                 patch.object(vanilla.time, "monotonic", side_effect=[0, 21]):
             arrival.return_value = {"ok": True}
-            result = await vanilla.resolve_containment(native, None, state, {"quest": "MG05"})
+            result = await vanilla.resolve_containment(native, None, state, {"quest": "MG05", "loadEpoch": 1})
         self.assertFalse(result["ok"])
         self.assertEqual(result["reason"], "containment-objective-not-completed")
 

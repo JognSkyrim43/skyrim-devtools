@@ -339,12 +339,15 @@ def register(mcp, native, manager, mode, sleep_at_bed):
         return output(await native("VN.overlay", action="read"))
 
     @mcp.tool()
-    async def vn_pick(text: str) -> str:
-        """Pick a unique visible OStim VN choice by its exact displayed text."""
+    async def vn_pick(text: str, ordinal: int | None = None) -> str:
+        """Pick a visible OStim VN choice by exact text. For identical labels, pass their one-based ordinal."""
         async with mode.action:
-            result = await native("VN.overlay", action="pick", text=text, retry_on_disconnect=False)
+            result = await native("VN.overlay", action="pick", text=text, ordinal=ordinal, retry_on_disconnect=False)
             if mode.enabled and result.get("ok"):
-                await mode.evidence(native, "vn-choice", {"text": result["choice"]}, screenshot=True)
+                choice = {"text": result["choice"]}
+                if "ordinal" in result:
+                    choice["ordinal"] = result["ordinal"]
+                await mode.evidence(native, "vn-choice", choice, screenshot=True)
             return output(result)
 
     @mcp.tool()
