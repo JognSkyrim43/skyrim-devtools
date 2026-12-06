@@ -11,13 +11,18 @@ MOVED = re.compile(r"(?P<story>\S+) '(?P<from>[^']*)' -> '(?P<beat>[^']*)'(?P<re
 ARRIVED = re.compile(r"now at '(?P<beat>[^']*)'")
 AT = re.compile(r"at '(?P<beat>[^']*)'")
 CHOICES = re.compile(r"(\d+) choices")
+BEAT = re.compile(r"ModEvent OSV_Beat \((\S+),\s*0(?:\.0+)?\)")
+FIRST_NEXT_GRACE_S = 8
 
 
 def step_parser(op, version):
     moving = None
+    moving_story = None
 
     def parse(line):
-        nonlocal moving
+        nonlocal moving, moving_story
+        if moving and (beat := BEAT.search(line)) and beat[1] == f"{moving_story}:{moving['beat']}":
+            return {**moving, "kind": "moved"}
         event = DEBUG.search(line)
         if not event or event["op"] != op:
             return None
@@ -29,8 +34,6 @@ def step_parser(op, version):
                 return {**moving, "kind": "moved", "choices": choices}
             if message == "the script stopped":
                 return {**moving, "kind": "stopped"}
-            if message == "still moving after 20 s":
-                return {**moving, "kind": "transition-timeout"}
             return None
         if match := MOVED.fullmatch(message):
             if version and match["story"] != version:
@@ -38,6 +41,8 @@ def step_parser(op, version):
             fields = {k: match[k] for k in ("from", "beat")}
             if "moving" in match["rest"]:
                 moving = fields
+                moving_story = match["story"]
+                parse.transition = fields
                 return None
             return {"kind": "moved", "choices": choices, **fields}
         found = AT.search(message)
@@ -52,20 +57,20 @@ def step_parser(op, version):
             return {"kind": "blocked", "beat": beat, "choices": choices}
         return None
 
+    parse.transition = None
     return parse
 
 
-async def drive_story(console_result, result, steps, until_beat, max_steps, timeout_s, choices=None):
+async def drive_story(console_result, result, steps, until_beat, max_steps, timeout_s, choices=None,
+                      check_tutorial=None):
     routed_choices = choices is not None
     picked = 0
-    pending_transition = False
+    first_next = True
     if routed_choices:
         result["choicesUsed"] = 0
     for iteration in range(len(steps) + (max_steps if until_beat or routed_choices else 0)):
         automatic = iteration >= len(steps)
         if automatic and until_beat and result.get("beat") == until_beat:
-            if pending_transition:
-                return {**result, "ok": False, "reason": "transition-timeout"}
             break
         op = "next" if automatic else steps[iteration]
         if automatic and routed_choices and result.get("choices"):
@@ -76,18 +81,41 @@ async def drive_story(console_result, result, steps, until_beat, max_steps, time
                         "choice": choices[picked]}
             op = f"choose {choices[picked]}"
         started = time.monotonic()
+        deadline = started + timeout_s
+        retry_next = op == "next" and first_next
+        if op == "next":
+            first_next = False
+        waited = set()
+        attempts = 0
         while True:
+            attempts += 1
+            if check_tutorial:
+                await check_tutorial()
             parse = step_parser(op.split()[0], result.get("version"))
-            reply = await console_result(f"OSVCall {op}", op, parse, max(0, started + timeout_s - time.monotonic()))
+            reply = await console_result(f"OSVCall {op}", op, parse, max(0, deadline - time.monotonic()),
+                                         check_popup=check_tutorial,
+                                         retry_grace=min(FIRST_NEXT_GRACE_S, timeout_s / 2) if retry_next else None)
             kind = reply.get("kind")
-            if kind != "busy" or time.monotonic() >= started + timeout_s:
+            if parse.transition:
+                waited.add("scene-transition")
+            if time.monotonic() >= deadline:
                 break
-            await asyncio.sleep(0.1)
-        result["trail"].append({"op": op, "ms": round((time.monotonic() - started) * 1000), **reply})
+            if kind == "busy" or (op == "next" and kind == "blocked" and not reply.get("choices")):
+                waited.add("scene-transition" if kind == "busy" else "director-blocked")
+            elif retry_next and (reply.get("reason") == "osv-call-result-timeout" or kind == "no-active-story"):
+                waited.add("first-next-retry")
+                retry_next = False
+            else:
+                break
+            await asyncio.sleep(min(0.35, max(0, deadline - time.monotonic())))
+        result["trail"].append({"op": op, "ms": round((time.monotonic() - started) * 1000),
+                                "attempts": attempts, "waitedOn": sorted(waited), **reply})
         if reply.get("beat") is not None:
             result["beat"] = reply["beat"]
         if "choices" in reply:
             result["choices"] = reply["choices"]
+        elif kind == "moved":
+            result.pop("choices", None)
         if automatic and routed_choices and op.startswith("choose ") and kind in {
                 "moved", "ended", "transition-timeout"}:
             picked += 1
@@ -96,20 +124,12 @@ async def drive_story(console_result, result, steps, until_beat, max_steps, time
         if kind == "ended":
             result["ended"] = True
             break
-        # Next reports the available choices when starting at a decision, or when the
-        # prior beat's scene transition outlasted its log acknowledgement.
+        # Next reports the available choices when arriving through a scene transition
+        # that only acknowledged the beat, or when resuming at a decision.
         if automatic and routed_choices and op == "next" and kind == "blocked" and reply.get("choices"):
-            pending_transition = False
-            continue
-        if routed_choices and kind == "transition-timeout":
-            result.pop("choices", None)
-            pending_transition = True
             continue
         if kind != "moved":
             return {**result, "ok": False, "reason": kind or reply.get("reason", "step-failed")}
-        pending_transition = False
-    if pending_transition:
-        return {**result, "ok": False, "reason": "transition-timeout"}
     if until_beat and result.get("beat") != until_beat:
         return {**result, "ok": False, "reason": "beat-not-reached"}
     if routed_choices and not until_beat and not result.get("ended"):

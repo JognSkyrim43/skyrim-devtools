@@ -55,15 +55,6 @@ namespace
         return path ? savepath::Classify(path, dir, marker) : savepath::Layout::Refused;
     }
 
-    void RequireIsolatedSavePath()
-    {
-        if (CurrentSaveLayout() == savepath::Layout::Refused) {
-            throw RpcError(code::notReady,
-                           "The isolated save path is not active (a Saves folder, or an MO2 local-saves profile whose "
-                           "name ends in -devtools or that holds the marker file, with the host naming its saves folder)");
-        }
-    }
-
     void BeginLoad(const std::string& name, bool wait, const ReplyPtr& reply)
     {
         RequireUI();
@@ -93,6 +84,12 @@ namespace
         if (message.type == SKSE::MessagingInterface::kPreLoadGame) {
             state::loadCompleted = false;
             state::loadSucceeded = false;
+            std::lock_guard lock(loadMutex);
+            if (pendingSave.empty()) {
+                // Requests through BeginLoad already advanced the epoch. Menu and quick loads must
+                // also invalidate in-flight fixture commands and HUD cursors from the previous world.
+                ++state::epoch;
+            }
             return;
         }
         if (message.type != SKSE::MessagingInterface::kPostLoadGame) {
@@ -182,6 +179,18 @@ namespace
             { "menus", cachedMenus }, { "foreground", GameIsForeground() },
             { "headless", GetConfig().headless }, { "lastSave", save.empty() ? Json(nullptr) : Json(save) },
             { "uiBusy", true } };
+    }
+}
+
+namespace devtools
+{
+    void RequireIsolatedSavePath()
+    {
+        if (CurrentSaveLayout() == savepath::Layout::Refused) {
+            throw RpcError(code::notReady,
+                           "The isolated save path is not active (a Saves folder, or an MO2 local-saves profile whose "
+                           "name ends in -devtools or that holds the marker file, with the host naming its saves folder)");
+        }
     }
 }
 

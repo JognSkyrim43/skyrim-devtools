@@ -173,12 +173,16 @@ def choose_cast(roles, candidates, overrides, radius=2000):
 def bed_sleep(native, manager):
     lock = asyncio.Lock()
 
-    async def sleep(hours, ref=None, timeout_s=90):
+    async def sleep(hours, ref=None, timeout_s=90, cell=None):
+        from .flows import walk_to_goal
+
         if not 1 <= hours <= 24 or not 5 <= timeout_s <= 300:
             raise GameError("hours must be 1 to 24 and timeout_s 5 to 300")
         ref_id_value = ref_id(ref)
         if ref is not None and not ref_id_value:
             raise GameError("ref must be a placed bed's hex reference ID")
+        if cell is not None and not re.fullmatch(r"[A-Za-z0-9_]{1,128}", cell):
+            raise GameError("cell must be a cell editor ID")
 
         async with lock:
             session = manager.session_id
@@ -188,8 +192,26 @@ def bed_sleep(native, manager):
             epoch = snapshot["loadEpoch"]
             deadline = time.monotonic() + timeout_s
             options = {"loadEpoch": epoch, "retry_on_disconnect": False}
-            beds = (await native("Sleep.beds", refID=ref_id_value, **options))["beds"]
+            if cell:
+                travel = await walk_to_goal(native, manager, {"cell": cell},
+                                            min(180, deadline - time.monotonic()), load_epoch=epoch)
+                if not travel["ok"]:
+                    return {"ok": False, "reason": "bed-cell-not-reached", "travel": travel, "candidates": []}
+            try:
+                beds = (await native("Sleep.beds", refID=ref_id_value, **options))["beds"]
+            except GameError as error:
+                if error.rpc_code != -32010 or ref_id_value is None:
+                    raise
+                return {"ok": False, "reason": "bed-ref-unavailable", "refID": ref_id_value,
+                        "cell": cell, "candidates": []}
+            beds.sort(key=lambda bed: (not bed["usable"],
+                                      bed["distance"] if bed.get("distance") is not None else float("inf")))
+            candidates = [{key: bed.get(key) for key in ("refID", "name", "distance", "cell", "usable", "reason")}
+                          for bed in beds]
             attempts = []
+
+            def failure(reason, **details):
+                return {"ok": False, "reason": reason, "attempts": attempts, "candidates": candidates, **details}
 
             async def get_sleep_state():
                 state = await native("Sleep.state", retry_on_disconnect=False)
@@ -199,7 +221,7 @@ def bed_sleep(native, manager):
 
             for bed in beds:
                 if time.monotonic() >= deadline:
-                    return {"ok": False, "reason": "approach-timeout", "attempts": attempts}
+                    return failure("approach-timeout")
                 target = bed["refID"]
                 attempt = {"refID": target, "name": bed.get("name")}
                 attempts.append(attempt)
@@ -208,30 +230,17 @@ def bed_sleep(native, manager):
                     continue
                 distance = bed.get("distance")
                 if distance is None or distance > 90:
-                    # Do not activate as part of Nav.goto: the bed may have become occupied.
-                    trip = await native("Nav.goto", goal={"refID": target, "radius": 90}, route="local",
-                                        run=False, onCombat="stop", onDialogue="stop", onMessageBox="stop",
-                                        onMenu="stop",
-                                        timeoutS=min(20 if ref is None else timeout_s, deadline - time.monotonic()), **options)
-                    try:
-                        while True:
-                            nav = await native("Nav.status", retry_on_disconnect=False)
-                            if not nav["active"] or nav["nav"]["id"] != trip["id"] or time.monotonic() >= deadline:
-                                break
-                            await asyncio.sleep(0.15)
-                    finally:
-                        if manager.session_id == session:
-                            with suppress(GameError):
-                                await native("Nav.cancel", id=trip["id"], retry_on_disconnect=False)
-                    last = nav.get("last") or {}
-                    if nav["active"] or last.get("id") != trip["id"] or last.get("state") != "arrived":
-                        attempt["reason"] = last.get("reason") or "bed-not-reached"
+                    trip = await walk_to_goal(native, manager, {"refID": target, "radius": 90},
+                                              min(12 if ref is None else 180, deadline - time.monotonic()),
+                                              load_epoch=epoch)
+                    if not trip["ok"]:
+                        attempt["reason"] = trip["reason"]
                         if attempt["reason"].startswith("Interrupted by ") or attempt["reason"] == "The player died":
-                            return {"ok": False, "reason": "approach-interrupted", "attempts": attempts}
+                            return failure("approach-interrupted")
                         continue
 
                 if time.monotonic() >= deadline:
-                    return {"ok": False, "reason": "approach-timeout", "attempts": attempts}
+                    return failure("approach-timeout")
                 activated = await native("Sleep.activate", refID=target, **options)
                 if activated.get("reason"):
                     attempt["reason"] = activated["reason"]
@@ -244,13 +253,13 @@ def bed_sleep(native, manager):
                         break
                     await asyncio.sleep(0.1)
                 if menu["messageBox"] or (menu["open"] and not menu["sleeping"]):
-                    return {"ok": False, "reason": "sleep-menu-blocked", "attempts": attempts}
+                    return failure("sleep-menu-blocked")
                 if not menu["open"]:
                     attempt["reason"] = "sleep-menu-did-not-open"
                     continue
 
                 if time.monotonic() >= deadline:
-                    return {"ok": False, "reason": "sleep-menu-timeout", "attempts": attempts}
+                    return failure("sleep-menu-timeout")
                 before = await native("Game.time", retry_on_disconnect=False)
                 confirmed = await native("Sleep.confirm", hours=hours, **options)
                 while True:
@@ -262,9 +271,9 @@ def bed_sleep(native, manager):
                                 "wakeTime": wake, "advancedHours": round((wake["daysPassed"] - before["daysPassed"]) * 24, 4),
                                 "attempts": attempts}
                     if time.monotonic() >= deadline:
-                        return {"ok": False, "reason": "wake-not-observed", "refID": target, "attempts": attempts}
+                        return failure("wake-not-observed", refID=target)
                     await asyncio.sleep(0.15)
 
-            return {"ok": False, "reason": "no-usable-bed", "attempts": attempts}
+            return failure("no-usable-bed")
 
     return sleep

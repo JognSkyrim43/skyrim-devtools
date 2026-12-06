@@ -46,9 +46,9 @@ So: one process for the whole batch, one call per step, structured state over sc
 2. Between cases, `load_save(name, setup=[...])` or `reload(setup=[...])`: the load waits for input and then
    runs the setup commands as `console_batch` does. `loadedSave` and the load replies include `loadMs`
    (engine load) and `postLoadMs` (wait for input).
-3. Dialogue: `talk_to(npc="Faralda", topics=["join the College"])` finds the actor by name, moves the player
-   next to them when they are farther than 400 units, opens the conversation and picks each topic, skipping
-   the voice audio. It returns every line spoken and the topics left on screen; a missing topic stops with
+3. Dialogue: `talk_to(npc="Faralda", topics=["join the College"])` finds the actor by name, approaches
+   through available load doors when needed, opens the conversation and picks each topic, skipping
+   the voice audio. It returns the recorded lines, topics left on screen and a HUD cursor. A missing topic stops with
    `ok: false` and the topics offered. For finer control use `dialogue_start(wait=true)` and
    `dialogue_select(index=..., wait=true, skip=true)`.
 4. Quests: `quest_check(quest="MQ101", set_stage=20, stage=20, objectives=[{"text": "Talk", "state": "shown"}])`
@@ -67,19 +67,22 @@ So: one process for the whole batch, one call per step, structured state over sc
 - Load the tool schemas together before the first case. `osv_call(operation="start", key="story-id")`
   selects the player with `prid 14` so OStim VN discovers nearby cast. Use `actor` with a placed hex
   reference ID to pass one explicit partner. The result reports the selection and explicit partners.
-- `osv_setup` resolves the named cast for the selected script version. It reports missing or ambiguous
-  roles before changing the world. Use `version` to select an alternate version and `cast_refs` to
-  pin ambiguous characters by character ID. Optional `sex` changes the player only when necessary,
-  and `flags` sets the supplied values after the cast arrives.
+- `osv_setup` resolves the story cast and an optional `npcs` list of names or placed references.
+  Use `version` to select an alternate version and `cast_refs` to pin ambiguous characters.
+  `stages` maps quest IDs to expected stages. Setup checks the observed stage, applies optional
+  `sex`, `hour` and `flags`, then brings the cast to the player and measures the final distance.
+  With `hold=true` (the default), it holds the cast in place until story end, a new setup or
+  a save load. Use `actor_release_holds` for a manual release.
 - `wait_game_time` takes either `hours` or `until_hour`. Earlier target hours wrap through midnight.
   It advances the engine clock, checks `GameDaysPassed`, and restores the original timescale after the
   wait or cancellation. `osv_setup(hour=...)` uses the same clock. Use `quick_state(flags=[...])`
   to see the reached day, hour, sex, cell, location ancestry, menu state and requested flags.
 - Use `sleep_in_bed(hours=9)` for sleep-dependent quests and counters. It tries loaded beds in the
   current cell in distance order, skips occupied or unavailable beds, and walks to the first one
-  that opens the sleep menu. Pass `ref="00024B7C"` to navigate to one placed bed. The reply includes the bed
-  reference, the game's wake time, and whether sleep was interrupted. Hours are whole numbers from
-  1 to 24. Rent an inn bed through dialogue before using it.
+  that opens the sleep menu. Pass `ref="00024B7C"` to navigate to one placed bed. Supply its `cell`
+  editor ID when the game cannot resolve the bed until its cell loads. Failure replies list
+  candidate beds and attempt results. Successful sleep reports the game's wake time.
+  Hours are whole numbers from 1 to 24. Rent an inn bed through dialogue before using it.
 - `story_start(story_or_quest="QuestEditorID", move="player")` looks up a quest's first objective
   NPC or its actor aliases, reports the placed ref ID and current location, and moves the player there.
   Omit `move` to inspect only or use `move="npc"` to bring the NPC to the player. If several NPCs match,
@@ -110,13 +113,14 @@ So: one process for the whole batch, one call per step, structured state over sc
   for a method among the scripts attached to a quest, which can be qualified with a script name.
   DevTools uses Skyrim's Papyrus VM directly and requires the script name.
   [Bethesda Creation Kit command reference](https://starfield.creationkit.bethesda.net/CallQuestFunction)
-- `osv_story(choices=["2", "1"])` drives a running story to the end, taking the given zero-based
-  choice indexes in order. Add `story` to start it first or `until_beat` to stop at a beat.
-  It reports `choicesUsed` and stops at an unplanned or out-of-range choice. Explicit `steps` and
-  plain `until_beat` also work. The tool reads OStim VN debug acknowledgements from the configured log.
-  For dialogue, `sweep_popups`
-  or `dialogue_start(sweep_popups=true)` selects Here for the story start prompt, acknowledges supported
-  messages and returns each dismissed prompt. An unfamiliar choice stops the sweep.
+- `osv_story(choices=[2, 1], start_prompt="Here")` waits for a dialogue-triggered story, selects
+  the matching location prompt if it appears, and takes the given zero-based choices. It handles
+  tutorials, waits through blocked transitions and retries an unacknowledged first Next once.
+  See `waits`, `popups` and `trail` in the result. Add `story` for a direct console start, or
+  `until_beat` to stop at a beat. Explicit `steps` work for scripted controls.
+- Use `hud_text(since=...)` with the `hudCursor` from `talk_to` to read buffered HUD text after it
+  fades, or `hud_text(mark=true)` before a manual trigger. A subsequent read can wait for the first
+  new entry with `timeout_s`. Use `wait_seconds` for a fixed delay and `wait_for` for an observable condition.
 - `summary=true` adds counts to console replies, returns matched log counts without log text,
   or returns a compact list of native method names. `rpc_methods` also takes `limit`.
 - Refresh the MCP server to load the new schemas. Install the built DevTools DLL for cast setup and

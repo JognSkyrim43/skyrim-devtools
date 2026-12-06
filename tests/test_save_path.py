@@ -37,6 +37,12 @@ class SessionUsesTheRule(unittest.TestCase):
         self.assertLess(listing.index("__mo_saves"), listing.index("RequireIsolatedSavePath"))
         self.assertLess(listing.index("RequireIsolatedSavePath"), listing.index("directory_iterator"))
 
+    def test_death_fixture_checks_save_isolation_before_mutation(self):
+        world = (HERE.parent / "native" / "state_world.cpp").read_text()
+        fixture = world[world.index('Register("Actor.testDeath"'):world.index('Register("Global.get"')]
+        self.assertLess(fixture.index('Require<bool>(params, "testSave")'), fixture.index("RequireIsolatedSavePath();"))
+        self.assertLess(fixture.index("RequireIsolatedSavePath();"), fixture.index("flags.reset"))
+
 
 if __name__ == "__main__":
     unittest.main()

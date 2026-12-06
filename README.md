@@ -75,19 +75,33 @@ screenshot {}                                    (image)
 game_stop {}                                     {"phase":"stopped","cleanExit":true}
 ~~~
 
-## Automatic playtesting with agents
+## Playtest fast path
 
-Start once with `game_start {save: "Fixture"}`; later `game_start` or `load_save` calls reuse the process and
-reset the fixture in seconds, and both take `setup` console commands to run once input is ready. Use
-`talk_to` to open a conversation and pick topics by text in one call, `quest_check` to set a stage and assert
-the stage and objectives, and `console_batch` for other setup and queries. Compare structured state; capture
-screenshots only for visual assertions. Finish with `game_stop`.
+Start once with `game_start {save: "Fixture"}`. Use `load_save` between cases that need a clean fixture and
+`game_stop` when the session is done. Run a dialogue-triggered case in four or five calls.
 
-- Use `osv_setup {story, sex?, hour?, flags?}` to bring the named cast to the player and set fixture prerequisites.
-- Use `osv_story {story, steps, until_beat}` to drive beats in one call. Omit `story` to continue the active run.
+1. `osv_setup {npcs, stages, hour, flags}` prepares quest stages, time and flags, and brings named NPCs
+   within verified reach. Add `story` to resolve its cast from OStim VN. Cast holds release when the story
+   ends or the next setup starts. Use `actor_release_holds` to release them on demand.
+2. `talk_to {npc, topics, close: true}` selects the story trigger by topic text. Save the returned `hudCursor`.
+3. `osv_story {start_prompt: "Here", choices: [0, 1]}` selects the location prompt if it appears, waits
+   for the story, dismisses tutorials and follows the supplied zero-based choices. Use the choices for
+   the case. Skip this call for a refusal case.
+4. `quest_check {quest, stage, objectives}` verifies the expected journal state.
+5. `hud_text {since: <hudCursor>}` reads captured subtitles and notifications, including post-dialogue
+   refusals after the text has faded. Add `timeout_s` when the first line is still pending.
+
+For travel cases, `travel_to_npc {npc}` walks to a named NPC through available load doors, and `talk_to`
+can do that as part of opening dialogue. `sleep_in_bed {hours}` tries nearby usable beds. Add `ref` for
+a specific bed and `cell` when its unloaded reference needs a destination cell to resolve. Use
+`wait_seconds {seconds}` for a delay and `wait_for` for a condition. In a disposable save,
+`actor_test_death {npc, test_save: true}` prepares a dead-NPC case.
+
+For direct debugging:
+
 - `osv_call` takes `operation`, `key` and optional `value`. For raw console `OSVCall check/start`, run
   `prid 14` first so OStim VN can discover partners nearby. The tools do this automatically unless you supply `actor`.
-- Use `console_batch {commands: ["moveto player"], target: "<NPC ref ID>"}` to move an NPC.
+- Use `actor_relocate {ref_id}` to move a placed NPC to the player and verify arrival.
 - Use `dialogue_start {ref_id: "<NPC ref ID>", sweep_popups: true}` and
   `dialogue_topics {npc: "<NPC ref ID>", topic: "<text>", responses: false}` to check dialogue conditions.
 - Use `quick_state {flags: [...]}` to verify the fixture and `wait_game_time {hours: 24}` to advance game time.

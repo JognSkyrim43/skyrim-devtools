@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // COMMUNITY(alandtse/CommonLibSSE-NG@7c27a75da3eb0db080c1f1f63f6df1b7cd733c2a, GPL-3.0-or-later)
 // HUD notifications and subtitles as events. Notifications come from a detour on the game's
-// notification function; subtitles are read from the subtitle manager while someone subscribes.
+// notification function; subtitles are sampled into a short history so they survive fading off screen.
 #include "events.h"
 #include "game.h"
 #include "menu_util.h"
@@ -9,7 +9,7 @@
 
 #include <MinHook.h>
 
-#include <atomic>
+#include <algorithm>
 #include <chrono>
 #include <deque>
 #include <mutex>
@@ -28,6 +28,20 @@ namespace
     std::deque<std::pair<std::uint64_t, std::string>> notices;
     std::uint64_t noticeSequence = 0;
     constexpr std::size_t noticeLimit = 200;
+    std::deque<Json> hudHistory;
+    std::uint64_t hudSequence = 0;
+    constexpr std::size_t hudLimit = 256;
+
+    // The caller owns noticeMutex, so a cursor sees both HUD streams in observed order.
+    void RecordHud(Json entry)
+    {
+        entry["seq"] = ++hudSequence;
+        entry["loadEpoch"] = state::epoch.load();
+        hudHistory.push_back(std::move(entry));
+        if (hudHistory.size() > hudLimit) {
+            hudHistory.pop_front();
+        }
+    }
 
     void HookedShow(const char* text, const char* sound, bool cancelIfQueued)
     {
@@ -37,6 +51,7 @@ namespace
                 std::lock_guard lock(noticeMutex);
                 seq = ++noticeSequence;
                 notices.emplace_back(seq, text);
+                RecordHud({ { "type", "notification" }, { "text", text } });
                 if (notices.size() > noticeLimit) {
                     notices.pop_front();
                 }
@@ -74,16 +89,24 @@ namespace
     void PollSubtitles()
     {
         std::set<std::pair<std::string, std::string>> shown;
+        auto epoch = state::epoch.load();
         while (true) {
             std::this_thread::sleep_for(100ms);
-            if (!state::dataLoaded || !events::Subscribed("subtitle")) {
-                shown.clear();
+            if (!state::dataLoaded) {
                 continue;
+            }
+            if (const auto current = state::epoch.load(); current != epoch) {
+                shown.clear();
+                epoch = current;
             }
             const auto now = CurrentSubtitles();
             std::set<std::pair<std::string, std::string>> current(now.begin(), now.end());
             for (const auto& line : current) {
                 if (!shown.contains(line)) {
+                    {
+                        std::lock_guard lock(noticeMutex);
+                        RecordHud({ { "type", "subtitle" }, { "speaker", line.first }, { "text", line.second } });
+                    }
                     events::Emit("subtitle", { { "speaker", line.first }, { "text", line.second } });
                 }
             }
@@ -132,10 +155,11 @@ DEVTOOLS_MODULE(MenuEvents)
     SetCapability("hudEvents", hooked);
     OnSkseMessage([](SKSE::MessagingInterface::Message& message) {
         if (message.type == SKSE::MessagingInterface::kDataLoaded) {
-            // The engine only builds subtitle entries while the preference is on; with it off an
-            // observer sees no NPC line at all.
-            if (const auto setting = RE::GetINISetting("bDialogueSubtitles:Interface")) {
-                setting->data.b = true;
+            // Post-dialogue refusals may use the general subtitle channel, like ambient NPC speech.
+            for (const auto* key : { "bDialogueSubtitles:Interface", "bGeneralSubtitles:Interface" }) {
+                if (const auto setting = RE::GetINISetting(key)) {
+                    setting->data.b = true;
+                }
             }
             std::thread(PollSubtitles).detach();
         }
@@ -158,4 +182,39 @@ DEVTOOLS_MODULE(MenuEvents)
         AllowOnly(params, {});
         return Json{ { "subtitles", menu::CurrentSubtitleLines() } };
     }, { .thread = Thread::UI });
+
+    Register("UI.hudHistory", [hooked](const Json& params) {
+        AllowOnly(params, { "since", "limit", "mark" });
+        std::lock_guard lock(noticeMutex);
+        const auto epoch = state::epoch.load();
+        auto lines = Json::array();
+        auto cursor = hudSequence;
+        std::uint64_t lost = 0;
+        if (!Optional(params, "mark", false)) {
+            const auto limit = std::clamp(Optional<int>(params, "limit", 50), 1, static_cast<int>(hudLimit));
+            const auto since = Optional<std::uint64_t>(params, "since", 0);
+            if (since > hudSequence) {
+                throw RpcError(code::invalidParams, "HUD cursor is ahead of this process");
+            }
+            if (params.contains("since") && !hudHistory.empty()) {
+                const auto first = hudHistory.front()["seq"].get<std::uint64_t>();
+                lost = first > since + 1 ? first - since - 1 : 0;
+            }
+            for (const auto& entry : hudHistory) {
+                if (entry["seq"] > since && entry["loadEpoch"] == epoch) {
+                    lines.push_back(entry);
+                }
+            }
+            if (lines.size() > static_cast<std::size_t>(limit)) {
+                if (params.contains("since")) {
+                    lines.erase(lines.begin() + limit, lines.end());
+                    cursor = lines.back()["seq"].get<std::uint64_t>();
+                } else {
+                    lines.erase(lines.begin(), lines.end() - limit);
+                }
+            }
+        }
+        return Json{ { "entries", lines }, { "cursor", cursor }, { "lost", lost },
+            { "loadEpoch", epoch }, { "notificationHook", hooked } };
+    }, { .thread = Thread::Any });
 }

@@ -58,6 +58,7 @@ namespace
 
     struct Process
     {
+        std::uint64_t loadEpoch = 0;
         int id = 0;
         std::string mode;
         Goal goal;
@@ -229,6 +230,8 @@ namespace
     {
         if (const auto ref = LookupRef(p.goal.ref)) {
             p.goal.point = ref->GetPosition();
+            p.goal.cell = ref->GetParentCell();
+            p.goal.world = ref->GetWorldspace();
         }
         return p.goal.point;
     }
@@ -405,12 +408,63 @@ namespace
         return hash;
     }
 
-    // A loaded load door whose other side is in the goal's cell or worldspace (one hop only).
     // Load doors a trip stopped using after being caught in a loop through them.
     std::set<RE::FormID>& BlockedDoors()
     {
         static std::set<RE::FormID> doors;
         return doors;
+    }
+
+    bool LeadsToGoal(RE::TESObjectREFR& door, const Goal& goal)
+    {
+        return goal.cell && goal.cell->IsInteriorCell() ? door.GetParentCell() == goal.cell :
+            goal.world && door.GetWorldspace() == goal.world;
+    }
+
+    // Look ahead through known interior links before taking an exterior detour. Only the first
+    // door needs loaded 3D. If farther links are unavailable, the caller can take a known exit.
+    RE::TESObjectREFR* InteriorRoute(RE::TESObjectCELL* here, const Goal& goal,
+        const std::vector<std::pair<double, RE::TESObjectREFR*>>& firstDoors)
+    {
+        using Hop = std::pair<RE::TESObjectCELL*, RE::TESObjectREFR*>;
+        std::deque<Hop> queue;
+        std::set<RE::TESObjectCELL*> seen{ here };
+        RE::TESObjectREFR* exit = nullptr;
+        for (const auto& [_, door] : firstDoors) {
+            const auto linked = door->extraList.GetTeleportLinkedDoor().get();
+            const auto cell = linked ? linked->GetParentCell() : nullptr;
+            if (cell && cell->IsInteriorCell() && seen.insert(cell).second) {
+                queue.emplace_back(cell, door);
+            }
+        }
+        while (!queue.empty() && seen.size() <= 64) {
+            const auto [cell, first] = queue.front();
+            queue.pop_front();
+            bool found = false;
+            cell->ForEachReference([&](RE::TESObjectREFR* ref) {
+                if (ref && ref->GetBaseObject() && ref->GetBaseObject()->Is(RE::FormType::Door) &&
+                    !ref->IsDisabled() && !ref->IsLocked() && !BlockedDoors().contains(ref->GetFormID())) {
+                    if (const auto linked = ref->extraList.GetTeleportLinkedDoor().get()) {
+                        if (LeadsToGoal(*linked, goal)) {
+                            found = true;
+                            return RE::BSContainer::ForEachResult::kStop;
+                        }
+                        if (const auto next = linked->GetParentCell(); next && seen.insert(next).second) {
+                            if (next->IsInteriorCell()) {
+                                queue.emplace_back(next, first);
+                            } else if (!exit) {
+                                exit = first;
+                            }
+                        }
+                    }
+                }
+                return RE::BSContainer::ForEachResult::kContinue;
+            });
+            if (found) {
+                return first;
+            }
+        }
+        return exit;
     }
 
     RE::TESObjectREFR* FindLoadDoor(RE::PlayerCharacter& player, const Goal& goal)
@@ -429,6 +483,7 @@ namespace
         RE::TESObjectREFR* exit = nullptr;
         double bestDistance = std::numeric_limits<double>::max();
         double exitDistance = std::numeric_limits<double>::max();
+        std::vector<std::pair<double, RE::TESObjectREFR*>> interiorDoors;
         tes->ForEachReferenceInRange(&player, 30000.0F, [&](RE::TESObjectREFR* ref) {
             const auto base = ref ? ref->GetBaseObject() : nullptr;
             if (!base || !base->Is(RE::FormType::Door) || ref->IsDisabled() || BlockedDoors().contains(ref->GetFormID())) {
@@ -439,22 +494,31 @@ namespace
                 return RE::BSContainer::ForEachResult::kContinue;
             }
             const auto cell = linked->GetParentCell();
-            const bool leads = goal.cell && goal.cell->IsInteriorCell() ? cell == goal.cell
-                                                                        : (goal.world && linked->GetWorldspace() == goal.world);
             const auto d = Dist3D(ref->GetPosition(), player.GetPosition());
-            if (leads) {
+            if (LeadsToGoal(*linked, goal)) {
                 if (d < bestDistance) {
                     bestDistance = d;
                     best = ref;
                 }
-            } else if (inInterior && cell && !cell->IsInteriorCell() && d < exitDistance &&
-                       !(ref->GetFormID() == recentDoor.arrival && now - recentDoor.at < doorMemoryS)) {
-                exitDistance = d;
-                exit = ref;
+            } else if (inInterior && cell && !ref->IsLocked()) {
+                if (cell->IsInteriorCell()) {
+                    interiorDoors.emplace_back(d, ref);
+                } else if (d < exitDistance &&
+                           !(ref->GetFormID() == recentDoor.arrival && now - recentDoor.at < doorMemoryS)) {
+                    exitDistance = d;
+                    exit = ref;
+                }
             }
             return RE::BSContainer::ForEachResult::kContinue;
         });
-        return best ? best : exit;
+        if (best) {
+            return best;
+        }
+        std::ranges::sort(interiorDoors, {}, &std::pair<double, RE::TESObjectREFR*>::first);
+        if (const auto first = InteriorRoute(here, goal, interiorDoors)) {
+            return first;
+        }
+        return exit;
     }
 
     // An ordinary (non-load) door just ahead of the player, which may be what blocks it.
@@ -1041,6 +1105,10 @@ namespace
         double radius = 0.0;
         auto target = CurrentTarget(p, radius);
 
+        if (p.goal.kind == "cell" && p.goal.cell && p.goal.cell->IsInteriorCell() && SameSpace(player, p.goal)) {
+            Arrive(p, player);
+            return;
+        }
         if (!p.door && p.viaIndex >= p.via.size() && !SameSpace(player, p.goal)) {
             if (const auto door = FindLoadDoor(player, p.goal)) {
                 p.door = door->GetFormID();
@@ -1817,6 +1885,10 @@ namespace
             return;
         }
         auto& p = *active;
+        if (p.loadEpoch != state::epoch.load()) {
+            Finish(p, "failed", "The save changed during navigation");
+            return;
+        }
         const auto player = RE::PlayerCharacter::GetSingleton();
         if (!player) {
             return;
@@ -2149,6 +2221,7 @@ DEVTOOLS_MODULE(NavGoto)
         }
         auto& player = Player();
         Process p;
+        p.loadEpoch = state::epoch.load();
         p.goal = ResolveGoal(params.value("goal", Json::object()), player);
         p.questText = p.goal.questText;
         p.questFinal = p.goal.questFinal;

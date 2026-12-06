@@ -45,6 +45,8 @@ namespace devtools
     bool Playable(RE::UI& ui);
     // Throws not-ready unless the world is playable and, when the caller passed loadEpoch, unchanged.
     void RequirePlayable(const Json& params);
+    // Throws unless the game's save path belongs to the isolated test setup.
+    void RequireIsolatedSavePath();
 
     // Presses a ControlMap user event the way a player's key does (needs the input hook). False when
     // input injection is unavailable.

@@ -110,9 +110,10 @@ DEVTOOLS_MODULE(Sleep)
         std::vector<Json> beds;
         const auto add = [&](RE::TESObjectREFR& ref, bool explicitRef) {
             const auto issue = BedIssue(ref, player, occupied, explicitRef);
-            if (!issue || explicitRef) {
+            if (explicitRef || !issue || std::string_view(issue) != "not-a-bed") {
                 const bool sameCell = ref.GetParentCell() == player.GetParentCell();
                 auto bed = DescribeRef(&ref, sameCell ? &player : nullptr);
+                bed["cell"] = DescribeCell(ref.GetParentCell());
                 bed["usable"] = !issue;
                 if (issue) {
                     bed["reason"] = issue;

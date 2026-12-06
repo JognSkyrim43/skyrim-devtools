@@ -393,7 +393,6 @@ def build_server(manager, recorder=None, board=None):
         return dumps(status)
 
     wait_clock = playtest.game_clock(native, manager)
-    ostim_wait, read_flags = ostim.register(mcp, manager, native, console_lock, wait_clock)
 
     @mcp.tool()
     async def wait_game_time(hours: float | None = None, until_hour: float | None = None,
@@ -405,11 +404,12 @@ def build_server(manager, recorder=None, board=None):
     sleep_at_bed = playtest.bed_sleep(native, manager)
 
     @mcp.tool()
-    async def sleep_in_bed(hours: int, ref: str | None = None, timeout_s: float = 90) -> str:
+    async def sleep_in_bed(hours: int, ref: str | None = None, timeout_s: float = 90, cell: str | None = None) -> str:
         """Sleep for 1 to 24 hours using a real bed and return the in-game wake time.
-        Uses the nearest available loaded bed in the current cell or a placed hex bed ref.
-        Walks there and waits for the engine to report wake or interrupted sleep."""
-        return dumps(await sleep_at_bed(hours, ref, timeout_s))
+        Uses the nearest usable bed in the current cell or a placed hex bed ref. Walks through
+        available load doors and lists candidates on failure. Supply a cell editor ID when an
+        unloaded nonpersistent bed ref needs its cell loaded first. Waits for real sleep and wake."""
+        return dumps(await sleep_at_bed(hours, ref, timeout_s, cell))
 
     @mcp.tool()
     async def quick_state(flags: list[str] | None = None) -> str:
@@ -619,13 +619,28 @@ def build_server(manager, recorder=None, board=None):
         return dumps(await travel_to_target({**target, "refID": ref_id}, tolerance, timeout_s))
 
     @mcp.tool()
+    async def travel_to_npc(npc: str, timeout_s: float = 60) -> str:
+        """Find an NPC by name or placed hex reference, then walk within conversation range through
+        available load doors. Returns the chosen NPC and the final navigation state."""
+        if not 1 <= timeout_s <= 180:
+            raise GameError("timeout_s must be 1 to 180")
+        target, failure = await flows.resolve_actor(native, manager, npc)
+        if target is None:
+            return dumps({"ok": False, "npc": npc, **failure})
+        trip = await flows.walk_to_goal(native, manager, {"refID": target["refID"], "radius": 150}, timeout_s)
+        return dumps({**trip, "npc": target})
+
+    @mcp.tool()
     async def actor_ready(ref_id: str, timeout_s: float = 5, max_distance: float | None = None) -> str:
         """Wait for a living, loaded actor within reach, outside combat/scenes, with a stable AI package.
         Reports the package, scene, distance, and readiness reason. Leaves the actor where they are."""
         return dumps(await flows.actor_readiness(native, ref_id, timeout_s, max_distance))
 
-    async def relocate_actor(ref_id, destination_ref_id, timeout_s, tolerance, max_distance):
-        move = await native("Actor.moveTo", refID=ref_id, destinationID=destination_ref_id, retry_on_disconnect=False)
+    async def relocate_actor(ref_id, destination_ref_id, timeout_s, tolerance, max_distance,
+                             *, hold=None, load_epoch=None):
+        near_player = playtest.ref_id(destination_ref_id) == "00000014"
+        move = await native("Actor.moveTo", refID=ref_id, destinationID=destination_ref_id, hold=hold,
+                            loadEpoch=load_epoch, retry_on_disconnect=False)
         deadline = time.monotonic() + max(0, min(timeout_s, 30))
         tolerance = max(1, min(tolerance, 500))
         while True:
@@ -636,7 +651,16 @@ def build_server(manager, recorder=None, board=None):
             remaining = deadline - time.monotonic()
             if arrived:
                 ready = await flows.actor_readiness(native, ref_id, remaining, max_distance)
-                return {**move, "arrived": True, "ready": ready["ready"], "readiness": ready}
+                final = await native("Ref.get", refID=ref_id)
+                destination = await native("Player.state") if near_player else move
+                pos = final.get("pos")
+                dest_pos = destination.get("pos")
+                cell = (destination.get("cell") or {}).get("formID")
+                same_cell = cell is not None and (final.get("cell") or {}).get("formID") == cell
+                distance = math.dist(pos, dest_pos) if same_cell and pos is not None and dest_pos is not None else None
+                arrived = distance is not None and distance <= tolerance
+                return {**move, "arrived": arrived, "distance": distance, "ready": arrived and ready["ready"],
+                        "readiness": ready, **({} if arrived else {"reason": "actor-moved-away"})}
             if remaining <= 0:
                 return {**move, "arrived": False, "reason": "destination-not-reached", "actor": state}
             await asyncio.sleep(min(0.15, remaining))
@@ -647,6 +671,48 @@ def build_server(manager, recorder=None, board=None):
         """Move an enabled NPC to a placed reference (defaults to the player). For an offset use a nearby
         marker as the destination. Wait for the actual cell and position, then report activation readiness."""
         return dumps(await relocate_actor(ref_id, destination_ref_id, timeout_s, tolerance, max_distance))
+
+    @mcp.tool()
+    async def actor_release_holds(npcs: list[str] | None = None) -> str:
+        """Release all case NPCs or a list of names or placed hex references."""
+        ids = None
+        if npcs is not None:
+            ids = []
+            for npc in npcs:
+                if ref := playtest.ref_id(npc):
+                    ids.append(ref)
+                    continue
+                target, failure = await flows.resolve_actor(native, manager, npc)
+                if not target:
+                    return dumps({"ok": False, "npc": npc, **failure})
+                ids.append(target["refID"])
+        return dumps({"ok": True, **await native("Actor.releaseHolds", refIDs=ids, retry_on_disconnect=False)})
+
+    @mcp.tool()
+    async def actor_test_death(npc: str, test_save: bool, kill: bool = True, timeout_s: float = 5) -> str:
+        """Clear essential/protected flags on a loaded NPC instance in a disposable test save.
+        test_save=true confirms the fixture. kill=true also kills through the engine and verifies death."""
+        if not test_save or not 0 <= timeout_s <= 30:
+            raise GameError("test_save=true and timeout_s between 0 and 30 are required")
+        session = manager.session_id
+        snapshot = await native("Events.snapshot")
+        target, failure = await flows.resolve_actor(native, manager, npc)
+        if not target:
+            return dumps({"ok": False, "npc": npc, **failure})
+        result = await native("Actor.testDeath", refID=target["refID"], testSave=True, kill=kill,
+                              loadEpoch=snapshot["loadEpoch"], retry_on_disconnect=False)
+        deadline = time.monotonic() + timeout_s
+        while kill and not result["dead"] and time.monotonic() < deadline:
+            await asyncio.sleep(min(0.1, max(0, deadline - time.monotonic())))
+            current = await native("Events.snapshot")
+            if (not input_ready(current) or current["loadEpoch"] != snapshot["loadEpoch"] or
+                    manager.session_id != session):
+                return dumps({**result, "ok": False, "reason": "world-changed"})
+            actor = await native("Ref.get", refID=target["refID"])
+            result.update(ok=actor["dead"], dead=actor["dead"])
+        if not result["ok"]:
+            result["reason"] = "death-not-observed" if kill else "protection-still-active"
+        return dumps(result)
 
     @mcp.tool()
     async def story_start(story_or_quest: str, move: str = "none", alias: str | None = None,
@@ -706,6 +772,36 @@ def build_server(manager, recorder=None, board=None):
         return dumps(result)
 
     # ---- waiting and events -------------------------------------------------------------------
+
+    @mcp.tool()
+    async def wait_seconds(seconds: float) -> str:
+        """Wait for real time to pass. Use wait_for for menu, event and state conditions."""
+        if not 0 <= seconds <= 300:
+            raise GameError("seconds must be between 0 and 300")
+        began = time.monotonic()
+        await asyncio.sleep(seconds)
+        return dumps({"ok": True, "waitedMs": round((time.monotonic() - began) * 1000)})
+
+    @mcp.tool()
+    async def hud_text(since: dict | None = None, mark: bool = False, limit: int = 50,
+                       timeout_s: float = 0) -> str:
+        """Read buffered HUD subtitles and notifications, including lines spoken after dialogue closes.
+        mark=true captures a cursor. Pass it or talk_to's hudCursor as since. With a cursor, timeout_s
+        waits for the first new entry (0 to 30 seconds). Reading does not consume entries."""
+        if not 1 <= limit <= 256 or not 0 <= timeout_s <= 30 or (timeout_s and since is None):
+            raise GameError("limit is 1 to 256 and timeout_s is 0 to 30 with a since cursor")
+        if since is not None and (mark or since.get("session") != manager.session_id or
+                                  type(since.get("seq")) is not int or since["seq"] < 0 or
+                                  type(since.get("loadEpoch")) is not int):
+            raise GameError("since needs a HUD cursor from this game session")
+        deadline = time.monotonic() + timeout_s
+        while True:
+            state = await native("UI.hudHistory", mark=mark, since=since["seq"] if since else None, limit=limit)
+            if since and (state["loadEpoch"] != since["loadEpoch"] or manager.session_id != since["session"]):
+                return dumps({"ok": False, "reason": "world-changed"})
+            if state["entries"] or time.monotonic() >= deadline:
+                return dumps({**state, "ok": True, "cursor": flows.hud_cursor(manager, state)})
+            await asyncio.sleep(min(0.15, max(0, deadline - time.monotonic())))
 
     @mcp.tool()
     async def wait_for(
@@ -933,9 +1029,13 @@ def build_server(manager, recorder=None, board=None):
         elif kind == "message-box":
             return {"ok": False, "reason": "no-message-box"}
         else:
-            menus = await manager.call("UI.listMenus")
             menu = TUTORIAL_MENU
-            if not any(m["name"] == menu and m["open"] for m in menus):
+            if manager.has_method("UI.isMenuOpen"):
+                opened = (await native("UI.isMenuOpen", name=menu))["open"]
+            else:
+                menus = await manager.call("UI.listMenus")
+                opened = any(m["name"] == menu and m["open"] for m in menus)
+            if not opened:
                 return {"ok": False, "reason": "no-supported-popup"}
             result = await manager.call("UI.closeMenu", name=menu, wait=True, retry_on_disconnect=False)
         deadline = time.monotonic() + 3
@@ -980,6 +1080,11 @@ def build_server(manager, recorder=None, board=None):
         Uses Here for the story start prompt. Returns each prompt and its button, or the blocking box."""
         return dumps(await playtest.sweep_message_boxes(native, limit))
 
+    async def dismiss_tutorial():
+        return await dismiss_popup("tutorial")
+
+    ostim_wait, read_flags = ostim.register(mcp, manager, native, console_lock, wait_clock,
+                                           relocate_actor, dismiss_tutorial)
     quest_check = flows.register(mcp, native, manager, dismiss_popup_sweep)
 
     @mcp.tool()

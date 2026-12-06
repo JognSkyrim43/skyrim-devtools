@@ -5,7 +5,10 @@
 #include "state_common.h"
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
+#include <limits>
+#include <tuple>
 #include <unordered_map>
 #include <set>
 
@@ -15,6 +18,51 @@ namespace
     using namespace devtools::view;
 
     const std::set<std::string> knownTypes{ "actor", "container", "door", "item", "activator", "furniture", "flora" };
+    std::unordered_map<RE::FormID, RE::ActorHandle> heldActors;
+    std::atomic<std::uint64_t> holdGeneration = 0;
+    using ActorFlags = RE::Actor::BOOL_FLAGS;
+
+    std::string Fold(std::string_view name)
+    {
+        std::string folded(name);
+        std::ranges::transform(folded, folded.begin(), [](unsigned char c) { return std::tolower(c); });
+        return folded;
+    }
+
+    Json ReleaseHolds(const std::set<RE::FormID>& ids = {})
+    {
+        auto released = Json::array();
+        std::erase_if(heldActors, [&](const auto& entry) {
+            if (!ids.empty() && !ids.contains(entry.first)) {
+                return false;
+            }
+            if (const auto actor = entry.second.get()) {
+                actor->GetActorRuntimeData().boolFlags.reset(ActorFlags::kMovementBlocked);
+                released.push_back(Hex(entry.first));
+            }
+            return true;
+        });
+        return released;
+    }
+
+    class StoryEndSink final : public RE::BSTEventSink<SKSE::ModCallbackEvent>
+    {
+        RE::BSEventNotifyControl ProcessEvent(const SKSE::ModCallbackEvent* event,
+            RE::BSTEventSource<SKSE::ModCallbackEvent>*) override
+        {
+            if (event && (event->eventName == "OSV_ScriptEnd" || event->eventName == "OSV_ScriptRunEnd")) {
+                if (const auto tasks = SKSE::GetTaskInterface()) {
+                    const auto generation = holdGeneration.load();
+                    tasks->AddTask([generation] {
+                        if (holdGeneration == generation) {
+                            ReleaseHolds();
+                        }
+                    });
+                }
+            }
+            return RE::BSEventNotifyControl::kContinue;
+        }
+    };
 
     RE::TESGlobal* RequireGlobal(const Json& params)
     {
@@ -161,6 +209,60 @@ DEVTOOLS_MODULE(StateWorld)
         return out;
     }, { .thread = Thread::Main });
 
+    Register("World.findActors", [](const Json& params) {
+        AllowOnly(params, { "name" });
+        const auto name = Require<std::string>(params, "name");
+        if (name.empty() || name.size() > 128) {
+            throw RpcError(code::invalidParams, "name must contain 1 to 128 bytes");
+        }
+        const auto query = Fold(name);
+        auto& player = RequirePlayer();
+        std::vector<RE::NiPointer<RE::Actor>> actors;
+        {
+            const auto [forms, lock] = RE::TESForm::GetAllForms();
+            if (forms) {
+                const RE::BSReadLockGuard guard{ lock };
+                for (const auto& [id, form] : *forms) {
+                    if (form && form->GetFormType() == RE::FormType::ActorCharacter && id != player.GetFormID()) {
+                        actors.emplace_back(form->As<RE::Actor>());
+                    }
+                }
+            }
+        }
+        std::vector<Json> matches;
+        for (const auto& actor : actors) {
+            if (!actor || actor->IsDeleted() || actor->IsDisabled() || actor->IsDead() || !actor->GetParentCell()) {
+                continue;
+            }
+            const auto label = RefName(actor.get());
+            const auto folded = label ? Fold(label) : std::string{};
+            if (!folded.contains(query)) {
+                continue;
+            }
+            const auto world = actor->GetWorldspace();
+            const bool sameSpace = actor->GetParentCell() == player.GetParentCell() ||
+                                   (world && world == player.GetWorldspace());
+            auto info = DescribeRef(actor.get(), sameSpace ? &player : nullptr);
+            info["cell"] = DescribeCell(actor->GetParentCell());
+            info["sameSpace"] = sameSpace;
+            info["loaded"] = actor->Is3DLoaded();
+            info["exact"] = folded == query;
+            matches.push_back(std::move(info));
+        }
+        std::ranges::sort(matches, [](const Json& a, const Json& b) {
+            const auto rank = [](const Json& entry) {
+                return std::tuple{ !entry["exact"].get<bool>(), !entry["loaded"].get<bool>(),
+                    entry.value("distance", std::numeric_limits<double>::max()), entry["refID"].get<std::string>() };
+            };
+            return rank(a) < rank(b);
+        });
+        const auto total = matches.size();
+        if (total > 40) {
+            matches.resize(40);
+        }
+        return Json{ { "refs", matches }, { "total", total } };
+    }, { .thread = Thread::Main });
+
     Register("World.crosshair", [](const Json& params) {
         AllowOnly(params, {});
         auto& player = RequirePlayer();
@@ -190,8 +292,12 @@ DEVTOOLS_MODULE(StateWorld)
     Register("Ref.get", [](const Json& params) {
         AllowOnly(params, { "refID" });
         const auto ref = RequireRef(params, "refID");
-        auto out = DescribeRef(ref, RE::PlayerCharacter::GetSingleton());
+        const auto player = RE::PlayerCharacter::GetSingleton();
+        auto out = DescribeRef(ref, player);
         out["cell"] = DescribeCell(ref->GetParentCell());
+        const auto world = ref->GetWorldspace();
+        out["sameSpace"] = player && (ref->GetParentCell() == player->GetParentCell() ||
+            (world && world == player->GetWorldspace()));
         if (const auto owner = ref->GetOwner()) {
             out["owner"] = Json{ { "formID", Hex(owner->GetFormID()) }, { "name", Name(owner->GetName()) } };
         }
@@ -203,7 +309,7 @@ DEVTOOLS_MODULE(StateWorld)
     }, { .thread = Thread::Main });
 
     Register("Actor.moveTo", [](const Json& params) {
-        AllowOnly(params, { "refID", "destinationID", "loadEpoch" });
+        AllowOnly(params, { "refID", "destinationID", "hold", "loadEpoch" });
         RequirePlayable(params);
         const auto ref = RequireRef(params, "refID");
         const auto actor = ref->As<RE::Actor>();
@@ -214,9 +320,74 @@ DEVTOOLS_MODULE(StateWorld)
         }
         Json out{ { "refID", Hex(actor->GetFormID()) }, { "destinationID", Hex(destination->GetFormID()) },
             { "cell", DescribeCell(destination->GetParentCell()) }, { "pos", Vec3(destination->GetPosition()) } };
+        if (Optional(params, "hold", false)) {
+            ++holdGeneration;
+            auto& flags = actor->GetActorRuntimeData().boolFlags;
+            if (!flags.any(ActorFlags::kMovementBlocked)) {
+                heldActors.try_emplace(actor->GetFormID(), actor->GetHandle());
+                flags.set(ActorFlags::kMovementBlocked);
+            }
+            out["held"] = flags.any(ActorFlags::kMovementBlocked);
+        }
         actor->MoveTo(destination);
         return out;
     }, { .thread = Thread::Main });
+
+    Register("Actor.releaseHolds", [](const Json& params) {
+        AllowOnly(params, { "refIDs", "loadEpoch" });
+        RequirePlayable(params);
+        std::set<RE::FormID> ids;
+        if (params.contains("refIDs")) {
+            for (const auto& id : Require<std::vector<Json>>(params, "refIDs")) {
+                ids.insert(ParseFormId(id, "refIDs"));
+            }
+            if (ids.empty()) {
+                return Json{ { "released", Json::array() } };
+            }
+        }
+        return Json{ { "released", ReleaseHolds(ids) } };
+    }, { .thread = Thread::Main });
+
+    Register("Actor.testDeath", [](const Json& params) {
+        AllowOnly(params, { "refID", "testSave", "kill", "loadEpoch" });
+        RequirePlayable(params);
+        if (!Require<bool>(params, "testSave")) {
+            throw RpcError(code::invalidParams, "testSave=true is required for NPC death fixtures");
+        }
+        RequireIsolatedSavePath();
+        auto& player = RequirePlayer();
+        const auto actor = RequireRef(params, "refID")->As<RE::Actor>();
+        if (!actor || actor == &player || actor->IsDisabled() || actor->IsDeleted() || !actor->Is3DLoaded()) {
+            throw RpcError(code::invalidParams, "Need a loaded, enabled NPC reference");
+        }
+        ReleaseHolds({ actor->GetFormID() });
+        const bool kill = Optional(params, "kill", true);
+        if (!actor->IsDead()) {
+            auto& flags = actor->GetActorRuntimeData().boolFlags;
+            // Per-reference flags include protection from quest aliases. Avoid editing the shared NPC base.
+            flags.reset(ActorFlags::kEssential, ActorFlags::kProtected);
+            if (kill) {
+                actor->KillImpl(&player, 0.0f, true, true);
+            }
+        }
+        const bool dead = actor->IsDead();
+        const bool essential = actor->IsEssential();
+        const bool protectedActor = actor->IsProtected();
+        return Json{ { "refID", Hex(actor->GetFormID()) }, { "dead", dead }, { "essential", essential },
+            { "protected", protectedActor }, { "ok", kill ? dead : !essential && !protectedActor } };
+    }, { .thread = Thread::Main });
+
+    OnSkseMessage([](SKSE::MessagingInterface::Message& message) {
+        if (message.type == SKSE::MessagingInterface::kDataLoaded) {
+            if (const auto source = SKSE::GetModCallbackEventSource()) {
+                static StoryEndSink sink;
+                source->AddEventSink(&sink);
+            }
+        } else if (message.type == SKSE::MessagingInterface::kPreLoadGame ||
+                   message.type == SKSE::MessagingInterface::kNewGame) {
+            ReleaseHolds();
+        }
+    });
 
     Register("Global.get", [](const Json& params) {
         AllowOnly(params, { "formID", "editorID" });

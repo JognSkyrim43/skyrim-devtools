@@ -10,9 +10,11 @@ import asyncio
 import json
 import math
 import time
+from contextlib import suppress
 
 from .manager import GameError, input_ready
 from .modtest import HEX_ID
+from .playtest import ref_id
 
 APPROACH_DISTANCE = 400.0
 SEARCH_RADIUS = 6000
@@ -22,6 +24,10 @@ SHOWN_STATES = {"displayed", "completedDisplayed", "failedDisplayed"}
 
 def dumps(value):
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
+def hud_cursor(manager, state):
+    return {"session": manager.session_id, "loadEpoch": state["loadEpoch"], "seq": state["cursor"]}
 
 
 def spoken(lines):
@@ -42,6 +48,71 @@ def pick_actor(refs, npc):
     exact = [r for r in living if (r.get("name") or "").lower() == name]
     partial = [r for r in living if name in (r.get("name") or "").lower()]
     return (exact or partial or [None])[0]
+
+
+async def resolve_actor(native, manager, npc):
+    """Pin a name to a placed NPC before moving anyone. Report ambiguous remote matches."""
+    npc = npc.strip()
+    if not npc:
+        raise GameError("npc needs a name or placed reference ID")
+    if manager.has_method("World.findActors"):
+        if form := ref_id(npc):
+            try:
+                target = await native("Ref.get", refID=form)
+            except GameError as error:
+                if error.rpc_code != -32010:
+                    raise
+                target = None
+            if target and target.get("type") == "actor" and form != "00000014":
+                return target, {}
+            return None, {"reason": "npc-not-found"}
+        found = (await native("World.findActors", name=npc))["refs"]
+        if not found:
+            return None, {"reason": "npc-not-found"}
+        rank = (found[0]["exact"], found[0]["loaded"])
+        matches = [actor for actor in found if (actor["exact"], actor["loaded"]) == rank]
+        if len(matches) > 1 and not rank[1]:
+            return None, {"reason": "ambiguous-npc", "candidates": matches}
+        return found[0], {}
+    nearby = await native("World.nearby", radius=SEARCH_RADIUS, types=["actor"], limit=200)
+    refs = nearby if isinstance(nearby, list) else nearby["refs"]
+    return pick_actor(refs, npc), {
+        "reason": "npc-not-found",
+        "nearbyActors": sorted({r["name"] for r in refs if r.get("name") and not r.get("dead")})[:40],
+    }
+
+
+async def walk_to_goal(native, manager, goal, timeout_s, *, load_epoch=None):
+    """Walk a reference or cell goal through load doors via Nav.goto and cancel on interruption."""
+    session = manager.session_id
+    deadline = time.monotonic() + timeout_s
+    trip = await native("Nav.goto", goal=goal, route="local", run=False, onCombat="stop",
+                        onDialogue="stop", onMessageBox="stop", onMenu="stop", timeoutS=timeout_s,
+                        loadEpoch=load_epoch, retry_on_disconnect=False)
+    status = {}
+    try:
+        while manager.session_id == session:
+            nav = await native("Nav.status", retry_on_disconnect=False)
+            if not nav["active"]:
+                status = nav.get("last") or {}
+                if status.get("id") != trip["id"]:
+                    return {"ok": False, "reason": "navigation-replaced"}
+                break
+            if nav["nav"]["id"] != trip["id"]:
+                return {"ok": False, "reason": "navigation-replaced"}
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(0.15, remaining))
+    finally:
+        if manager.session_id == session and not status:
+            with suppress(GameError):
+                await native("Nav.cancel", id=trip["id"], retry_on_disconnect=False)
+    if manager.session_id != session:
+        return {"ok": False, "reason": "session-changed"}
+    return {"ok": status.get("state") == "arrived", "id": trip["id"],
+            "reason": status.get("reason") or (None if status.get("state") == "arrived" else "travel-timeout"),
+            "navigation": status}
 
 
 def is_speaker(speaker, ref_id, name):
@@ -238,31 +309,36 @@ def register(mcp, native, manager, dismiss_popup_sweep):
 
     @mcp.tool()
     async def talk_to(npc: str, topics: list[str] | None = None, approach: bool = True, skip: bool = True,
-                      close: bool = False, timeout_ms: int | None = None, dismiss_popups: bool = False) -> str:
-        """Open a conversation with an NPC and pick topics in one call. `npc` is part of a loaded actor's name
-        (exact names win, then the nearest partial match within 6000 units) or a hex reference id. approach=true
-        moves the player next to an NPC farther than 400 units first. `topics` are topic texts to pick in order
+                      close: bool = False, timeout_ms: int | None = None, dismiss_popups: bool = False,
+                      travel_timeout_s: float = 60) -> str:
+        """Open a conversation by NPC name or placed hex reference and pick topics in one call. Exact
+        names win. With approach=true, walks through load doors when the NPC is in a different space
+        and approaches NPCs farther than 400 units. `topics` are topic texts to pick in order
         (case-insensitive; an exact text wins over a partial one). skip=true captures each line and skips its
         audio. Returns ok, the NPC, each step's spoken lines, the final status and the topics on screen. A missing
         topic stops the walk with ok=false and the topics that were offered. A conversation already open with this
         NPC is continued; one with someone else is closed first. close=true leaves the conversation at the end.
-        dismiss_popups=true first clears supported tutorials and message boxes that offer a cancel action."""
+        dismiss_popups=true first clears supported tutorials and message boxes that offer a cancel action.
+        Pass the returned hudCursor to hud_text to read subsequent HUD subtitles and notifications."""
+        if not 1 <= travel_timeout_s <= 180:
+            raise GameError("travel_timeout_s must be 1 to 180")
         popups = {}
         if dismiss_popups:
             sweep = await dismiss_popup_sweep()
             popups["popups"] = sweep
             if not sweep["ok"]:
                 return dumps({"ok": False, "error": "a popup is blocking dialogue", **popups})
-        nearby = await native("World.nearby", radius=SEARCH_RADIUS, types=["actor"], limit=200)
-        refs = nearby.get("refs", nearby if isinstance(nearby, list) else [])
-        target = pick_actor(refs, npc)
+        target, failure = await resolve_actor(native, manager, npc)
         if not target:
-            names = sorted({r.get("name") for r in refs if r.get("name") and not r.get("dead")})[:40]
-            return dumps({"ok": False, "error": f"no loaded actor named {npc!r} within {SEARCH_RADIUS} units",
-                          "nearbyActors": names, **popups})
+            return dumps({"ok": False, "error": f"could not resolve actor {npc!r}", **failure, **popups})
         ref_id, name = target["refID"], target.get("name")
         result = {"ok": True, "npc": {"refID": ref_id, "name": name, "distance": target.get("distance")},
                   "steps": [], **popups}
+
+        async def mark_hud():
+            if manager.has_method("UI.hudHistory"):
+                mark = await native("UI.hudHistory", mark=True)
+                result["hudCursor"] = hud_cursor(manager, mark)
 
         state = await native("Dialogue.state")
         continuing = bool(state.get("open")) and is_speaker(state.get("speaker"), ref_id, name)
@@ -271,7 +347,13 @@ def register(mcp, native, manager, dismiss_popup_sweep):
             state = await native("Dialogue.state")
         if not continuing:
             distance = target.get("distance")
-            if approach and distance is not None and distance > APPROACH_DISTANCE:
+            if approach and target.get("cell") and (target.get("sameSpace") is False or not target.get("loaded")):
+                result["travel"] = await walk_to_goal(native, manager, {"refID": ref_id, "radius": 150},
+                                                      travel_timeout_s)
+                if not result["travel"]["ok"]:
+                    return dumps({**result, "ok": False, "error": "could not travel to NPC"})
+                result["approached"] = True
+            elif approach and distance is not None and distance > APPROACH_DISTANCE:
                 await native("Player.teleport", refID=ref_id)
                 result["approached"] = True
                 if not await snapshot_ready(15):
@@ -292,11 +374,13 @@ def register(mcp, native, manager, dismiss_popup_sweep):
         elif not state.get("selectable"):
             state = await native("Dialogue.waitIdle", timeoutMs=timeout_ms, skip=skip, since=state.get("cursor"))
 
-        for topic in topics or []:
+        for index, topic in enumerate(topics or []):
             if state.get("status", "topics") not in ("topics", None) or not state.get("topics"):
                 result.update(ok=False, error=f"no topics to pick {topic!r} from (status {state.get('status')})")
                 break
             try:
+                if index == len(topics) - 1:
+                    await mark_hud()
                 picked = await native("Dialogue.select", text=topic)
             except GameError as error:
                 result.update(ok=False, error=f"topic {topic!r} not picked: {error}")
@@ -308,9 +392,13 @@ def register(mcp, native, manager, dismiss_popup_sweep):
         if state.get("submenu"):
             result["submenu"] = state["submenu"]
         result["topics"] = topic_texts(state)
+        if "hudCursor" not in result or (close and state.get("open")):
+            await mark_hud()
         if close:
-            await native("Dialogue.close")
-            result["closed"] = True
+            closed = await native("Dialogue.close")
+            result["closed"] = not closed.get("open")
+            if not result["closed"]:
+                result.update(ok=False, error="the conversation did not close")
         return dumps(result)
 
     @mcp.tool()
