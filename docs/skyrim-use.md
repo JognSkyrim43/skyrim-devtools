@@ -56,7 +56,7 @@ So: one process for the whole batch, one call per step, structured state over sc
    expectations it is a quest snapshot; `quest_active` is the journal (every quest with a shown objective).
 5. Batch console setup and queries with `console_batch` (up to 32 commands). Prefix a command with
    `@player`, `@selected`, `@none` or a hex reference ID, for example `@0001C19F moveto player`. Travel
-   replies keep the last four lines by default. Use `verbose=true` for the full transcript. Skyrim prints
+   replies suppress numeric condition traces and retain other console output. Use `verbose=true` for the full transcript. Skyrim prints
    command errors as ordinary output, so read each result.
    After an RPC failure `failedIndex` and `results` show where it stopped; a connection loss can leave the
    failed command's outcome unknown.
@@ -64,11 +64,17 @@ So: one process for the whole batch, one call per step, structured state over sc
 
 ## Story playtests
 
-- Load the tool schemas together before the first case. Use `osv_call(operation="start", key="story-id")`
-  for a direct OStim VN start. The default `cast="nearby"` temporarily neutralizes the global console
-  selection while the command runs, then restores it. It requires the updated DevTools DLL.
-  `cast="selected"` uses the ordinary OStim VN console behavior for a selected partner.
-  Direct start tests the story. To test the quest trigger, use dialogue or the authored entry point.
+- Load the tool schemas together before the first case. `osv_call(operation="start", key="story-id")`
+  selects the player with `prid 14` so OStim VN discovers nearby cast. Use `actor` with a placed hex
+  reference ID to pass one explicit partner. The result reports the selection and explicit partners.
+- `osv_setup` resolves the named cast for the selected script version. It reports missing or ambiguous
+  roles before changing the world. Use `version` to select an alternate version and `cast_refs` to
+  pin ambiguous characters by character ID. Optional `sex` changes the player only when necessary,
+  and `flags` sets the supplied values after the cast arrives.
+- `wait_game_time` takes either `hours` or `until_hour`. Earlier target hours wrap through midnight.
+  It advances the engine clock, checks `GameDaysPassed`, and restores the original timescale after the
+  wait or cancellation. `osv_setup(hour=...)` uses the same clock. Use `quick_state(flags=[...])`
+  to see the reached day, hour, sex, cell, location ancestry, menu state and requested flags.
 - `story_start(story_or_quest="QuestEditorID", move="player")` looks up a quest's first objective
   NPC or its actor aliases, reports the placed ref ID and current location, and moves the player there.
   Omit `move` to inspect only or use `move="npc"` to bring the NPC to the player. If several NPCs match,
@@ -89,7 +95,14 @@ So: one process for the whole batch, one call per step, structured state over sc
   `popup_dismiss(sweep=true)`. The sweep handles tutorials and message boxes with an engine cancel action.
 - Use `papyrus_log(pattern="QuestHelper", limit=20)` for a case-sensitive substring of the log and
   `rpc_methods(pattern="Quest.")` for case-insensitive method discovery. The log defaults to 50 lines.
-- Local adapters that expose `osv_story` can drive a running story with `steps` or `until_beat`.
+- `osv_story` drives a running story with `steps` or `until_beat`. Supply `story` to start it as well.
+  It uses existing OStim VN debug acknowledgements in the configured log. For dialogue, `sweep_popups`
+  or `dialogue_start(sweep_popups=true)` selects Here for the story start prompt, acknowledges supported
+  messages and returns each dismissed prompt. An unfamiliar choice stops the sweep.
+- `summary=true` adds counts to console replies, returns matched log counts without log text,
+  or returns a compact list of native method names. `rpc_methods` also takes `limit`.
+- Refresh the MCP server to load the new schemas. Install the built DevTools DLL for cast setup and
+  reference lookup, guarded popup selection, atomic console selection, and the full quick-state reply.
 
 ## Tools
 

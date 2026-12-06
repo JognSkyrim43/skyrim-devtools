@@ -1,0 +1,161 @@
+﻿import asyncio
+import json
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from skyrim_devtools.use import playtest, story_driver
+from test_use import Harness
+
+
+class PlaytestHelpers(unittest.IsolatedAsyncioTestCase):
+    def test_travel_filter_keeps_errors_and_query_output(self):
+        lines = ["GetStage >> 0.00", "Perk Rank >> 1", "GetActorValue: Variable10 >> 0.00",
+                 "Could not find location", "reference failed >> invalid"]
+        self.assertEqual(playtest.console_output("player.moveto 19", lines), (lines[-2:], 3))
+        self.assertEqual(playtest.console_output("getstage Quest", lines), (lines, 0))
+        self.assertEqual(playtest.console_output("coc SomeCell", lines, raw=True), (lines, 0))
+
+    def test_cast_resolves_placed_refs_and_reports_ambiguity(self):
+        roles = [{"role": "lead", "characterId": "Game.esm|000100", "optional": False}]
+        far = {"refID": "00000199", "distance": None, "loaded": False, "busy": False}
+        local = {"refID": "FF000100", "distance": 50, "loaded": True, "busy": False}
+        self.assertEqual(playtest.choose_cast(roles, {"Game.esm|000100": [far, local]}, {}),
+                         ({"Game.esm|000100": "FF000100"}, []))
+        chosen, problems = playtest.choose_cast(roles, {"Game.esm|000100": [far, {**far, "refID": "00000198"}]}, {})
+        self.assertEqual(chosen, {})
+        self.assertEqual(problems[0]["reason"], "ambiguous")
+
+    async def test_wait_game_time_crosses_midnight_and_restores_fractional_timescale(self):
+        before = {"day": 8, "hour": 23.9, "daysPassed": 3.99, "timescale": 20.125}
+        after = {"day": 9, "hour": 0.05, "daysPassed": 4.001, "timescale": 1000}
+        clock = iter([before, after])
+        changes = []
+
+        async def native(method, **params):
+            if method == "Events.snapshot":
+                return {"playable": True, "loadEpoch": 1}
+            if method == "Game.time":
+                return next(clock)
+            changes.append(params["value"])
+            return {**after, "timescale": params["value"]}
+
+        manager = SimpleNamespace(session_id="live")
+        result = await playtest.game_clock(native, manager)(until_hour=0.05)
+        self.assertEqual(changes, [1000, 20.125])
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["time"]["day"], 9)
+
+    async def test_wait_restores_after_cancellation(self):
+        changes = []
+        running = asyncio.Event()
+        clock = {"day": 8, "hour": 15, "daysPassed": 8, "timescale": 20}
+
+        async def native(method, **params):
+            if method == "Events.snapshot":
+                return {"playable": True, "loadEpoch": 1}
+            if method == "Game.time":
+                return clock
+            changes.append(params["value"])
+            running.set()
+            return {**clock, "timescale": params["value"]}
+
+        wait_task = asyncio.create_task(playtest.game_clock(native, SimpleNamespace(session_id="live"))(hours=1))
+        await running.wait()
+        wait_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await wait_task
+        self.assertEqual(changes, [1000, 20])
+
+    async def test_popup_sweep_uses_here_and_stops_at_unrecognized_confirmation(self):
+        here = {"open": True, "text": "Where should the story begin?", "cancellable": True,
+                "cancelIndex": 1, "buttons": [{"index": 0, "text": "Here"}, {"index": 1, "text": "Cancel"}]}
+        confirmation = {"open": True, "text": "Continue this action?",
+                        "buttons": [{"index": 0, "text": "Confirm"}, {"index": 1, "text": "Maybe"}]}
+        native = AsyncMock(side_effect=[here, {"text": "Here"}, confirmation])
+        result = await playtest.sweep_message_boxes(native, 4)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["dismissed"], [{"text": here["text"], "button": "Here"}])
+        self.assertEqual(result["blocked"], confirmation)
+        self.assertEqual(native.await_args_list[1].kwargs["messageText"], here["text"])
+
+    def test_story_step_waits_for_matching_arrival(self):
+        parse = story_driver.step_parser("choose", "example")
+        self.assertIsNone(parse("page: debug: next: example 'wrong' -> 'other'"))
+        self.assertIsNone(parse("page: debug: choose: example 'one' -> 'two', moving"))
+        self.assertIsNone(parse("page: debug: choose: now at 'other'"))
+        self.assertEqual(parse("page: debug: choose: now at 'two' (2 choices)"),
+                         {"kind": "moved", "from": "one", "beat": "two", "choices": 2})
+
+
+class PlaytestTools(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.harness = Harness()
+        await self.harness.text("game_start", save="Fixture")
+        self.socket = self.harness.sockets[0]
+        self.addAsyncCleanup(self.harness.manager.stop)
+
+    def methods(self, *names):
+        self.harness.manager.methods.update({name: {} for name in names})
+
+    async def test_dialogue_ref_id_alias_and_unknown_argument_diagnostic(self):
+        self.socket.results["Dialogue.state"] = {"open": False}
+        self.socket.results["Dialogue.start"] = {"opened": True, "refId": "0001C19F"}
+        result = json.loads(await self.harness.text("dialogue_start", refId="0X1c19f"))
+        self.assertTrue(result["opened"])
+        self.assertIn(("Dialogue.start", {"refID": "0001C19F"}), self.socket.calls)
+        with self.assertRaisesRegex(Exception, "Valid arguments: operation, key, value"):
+            await self.harness.text("osv_call", op="flag", key="example")
+
+    async def test_setup_moves_placed_cast_then_clears_selection_and_sets_flags(self):
+        self.methods("World.actorRefs", "Console.selection")
+        cast = "Skyrim.esm|012345"
+        placed = "00012346"
+        catalog = {"example": {"cast": {"player": {}, "partner": {"id": cast}}}}
+        self.harness.manager.config["ostimWebPort"] = 8790
+        self.socket.results.update({
+            "World.actorRefs": [{cast: [{"refID": placed, "distance": None, "loaded": False, "busy": False}]},
+                                {cast: [{"refID": placed, "distance": 0, "loaded": True, "busy": False}]}],
+            "Console.selection": {"refID": "00000014"},
+            "Player.state": [{"sex": "male"}, {"sex": "female"}],
+            "Console.execute": [{"lines": []}, {"lines": ["GetStage >> 0.00"]}, {"lines": []},
+                                {"lines": ["OSVCall: flag example.flag = 1"]}],
+        })
+        with patch("skyrim_devtools.use.ostim.web_read", return_value=catalog):
+            result = json.loads(await self.harness.text("osv_setup", story="example", sex="female",
+                                                        flags={"example.flag": 1}))
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["moved"][cast]["arrived"])
+        self.assertEqual(result["moved"][cast]["lines"], [])
+        self.assertEqual(result["flags"], {"example.flag": 1})
+        commands = [params for method, params in self.socket.calls if method == "Console.execute"]
+        self.assertEqual([params["command"] for params in commands],
+                         ["player.sexchange", "moveto player", "prid 14", "OSVCall flag example.flag 1"])
+        self.assertEqual(commands[1]["target"], placed)
+
+    async def test_quick_state_combines_native_and_optional_flag_reads(self):
+        self.methods("Game.time", "Console.selection", "UI.messageBox")
+        self.socket.results.update({
+            "Player.state": {"sex": "female", "cell": {"formID": "00011234"},
+                             "locationChain": [{"formID": "00076F3A"}, {"formID": "0001676B"}]},
+            "Game.time": {"day": 9, "hour": 6},
+            "Console.selection": {"refID": "00000014"},
+            "UI.messageBox": {"open": True, "text": "Example"},
+            "Console.execute": {"lines": ["OSVCall: flag example.flag = 0"]},
+        })
+        result = json.loads(await self.harness.text("quick_state", flags=["example.flag"]))
+        self.assertEqual(result["locationChain"][-1]["formID"], "0001676B")
+        self.assertEqual(result["selectedRef"], "00000014")
+        self.assertEqual(result["messageBox"]["text"], "Example")
+        self.assertEqual(result["flags"], {"example.flag": 0})
+
+    async def test_story_batches_steps_from_an_active_version(self):
+        self.socket.results["Console.execute"] = [
+            {"lines": ["OSVCall: playing: 'example-f' (story 'example')"]},
+            {"lines": ["page: debug: next: example-f 'start' -> 'decision' (2 choices)"]},
+            {"lines": ["page: debug: choose: example-f 'decision' -> 'done'"]},
+        ]
+        result = json.loads(await self.harness.text("osv_story", steps=["next", "choose 1"], until_beat="done"))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["beat"], "done")
+        self.assertEqual([step["op"] for step in result["trail"]], ["next", "choose 1"])

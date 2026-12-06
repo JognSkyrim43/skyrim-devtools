@@ -130,9 +130,21 @@ DEVTOOLS_MODULE(Console)
     SetCapability("console", hooked);
 
     Register("Console.execute", [](const Json& params) {
-        AllowOnly(params, { "command", "target", "loadEpoch" });
+        AllowOnly(params, { "command", "target", "loadEpoch", "selection" });
         if (params.contains("loadEpoch")) {
             RequirePlayable(params);
+        }
+        if (params.contains("selection")) {
+            const auto ref = view::RequireRef(params, "selection");
+            if (!ref->As<RE::Actor>()) {
+                throw RpcError(code::invalidParams, "selection must be the player's or an actor's reference ID");
+            }
+            const auto id = ref->GetFormID();
+            (void)console::Run("prid " + view::Hex(id), nullptr);
+            const auto selected = RE::Console::GetSelectedRef();
+            if (!selected || selected->GetFormID() != id) {
+                throw RpcError(code::consoleUnavailable, "Could not set the console selection");
+            }
         }
         RE::NiPointer<RE::TESObjectREFR> hold;
         const auto target = Target(params, hold);
@@ -171,6 +183,12 @@ DEVTOOLS_MODULE(Console)
         restore();
         return Json{ { "command", command }, { "lines", std::move(lines) } };
     }, { .thread = Thread::Main, .timeout = 15s });
+    Register("Console.selection", [](const Json& params) {
+        AllowOnly(params, {});
+        const auto selected = RE::Console::GetSelectedRef();
+        return Json{ { "refID", selected ? Json(view::Hex(selected->GetFormID())) : Json(nullptr) } };
+    }, { .thread = Thread::Main });
+
     Register("Console.history", [](const Json& params) {
         AllowOnly(params, { "since" });
         const auto since = Optional<std::uint64_t>(params, "since", 0);

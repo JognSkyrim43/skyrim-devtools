@@ -5,6 +5,8 @@
 #include "state_common.h"
 
 #include <algorithm>
+#include <charconv>
+#include <unordered_map>
 #include <set>
 
 namespace
@@ -33,9 +35,9 @@ namespace
         // Read the calendar's globals directly; the engine's formatting helpers are not safe to call here.
         const auto value = [](const RE::TESGlobal* global) { return global ? global->value : 0.0f; };
         const auto hour = value(calendar->gameHour);
-        return Json{ { "hour", Round(hour, 2) }, { "day", static_cast<int>(value(calendar->gameDay)) },
+        return Json{ { "hour", hour }, { "day", static_cast<int>(value(calendar->gameDay)) },
             { "month", static_cast<int>(value(calendar->gameMonth)) }, { "year", static_cast<int>(value(calendar->gameYear)) },
-            { "daysPassed", Round(value(calendar->gameDaysPassed), 3) }, { "timescale", Round(value(calendar->timeScale)) } };
+            { "daysPassed", value(calendar->gameDaysPassed) }, { "timescale", value(calendar->timeScale) } };
     }
 }
 
@@ -79,6 +81,84 @@ DEVTOOLS_MODULE(StateWorld)
             refs.push_back(DescribeRef(ref, &player));
         }
         return Json{ { "total", found.size() }, { "refs", std::move(refs) } };
+    }, { .thread = Thread::Main });
+
+    Register("World.actorRefs", [](const Json& params) {
+        AllowOnly(params, { "characterIDs" });
+        const auto ids = Require<std::vector<std::string>>(params, "characterIDs");
+        if (ids.size() > 64) {
+            throw RpcError(code::invalidParams, "characterIDs accepts up to 64 plugin|hex NPC IDs");
+        }
+        const auto handler = RE::TESDataHandler::GetSingleton();
+        if (!handler) {
+            throw RpcError(code::notReady, "The game data handler is not available");
+        }
+        auto& player = RequirePlayer();
+        std::unordered_map<RE::TESNPC*, std::vector<std::string>> bases;
+        auto out = Json::object();
+        for (const auto& id : ids) {
+            const auto bar = id.find('|');
+            RE::FormID local = 0;
+            const auto* end = id.data() + id.size();
+            if (bar == std::string::npos || bar == 0) {
+                throw RpcError(code::invalidParams, "Expected plugin|hex NPC ID");
+            }
+            const auto parsed = std::from_chars(id.data() + bar + 1, end, local, 16);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || local == 0) {
+                throw RpcError(code::invalidParams, "Expected plugin|hex NPC ID");
+            }
+            out[id] = Json::array();
+            const auto plugin = std::string_view(id).substr(0, bar);
+            const auto base = plugin == "dynamic" ? RE::TESForm::LookupByID<RE::TESNPC>(local) :
+                handler->LookupForm<RE::TESNPC>(local, plugin);
+            if (base) {
+                bases[base].push_back(id);
+            }
+        }
+        if (bases.empty()) {
+            return out;
+        }
+        // A named NPC's persistent reference can exist even when its 3D or cell is unloaded.
+        std::vector<std::pair<RE::NiPointer<RE::Actor>, RE::TESNPC*>> matches;
+        {
+            const auto [forms, lock] = RE::TESForm::GetAllForms();
+            if (!forms) {
+                return out;
+            }
+            const RE::BSReadLockGuard guard{ lock };
+            for (const auto& [_, form] : *forms) {
+                if (!form || form->GetFormType() != RE::FormType::ActorCharacter) {
+                    continue;
+                }
+                const auto actor = form->As<RE::Actor>();
+                if (!actor || actor == &player) {
+                    continue;
+                }
+                auto base = actor->GetActorBase();
+                if (base && base->IsDynamicForm()) {
+                    if (const auto root = base->GetRootFaceNPC()) {
+                        base = root;
+                    }
+                }
+                if (bases.contains(base)) {
+                    matches.emplace_back(actor, base);
+                }
+            }
+        }
+        for (const auto& [actor, base] : matches) {
+            if (actor->IsDead() || actor->IsDisabled() || actor->IsDeleted() || !actor->GetParentCell()) {
+                continue;
+            }
+            const bool sameCell = actor->GetParentCell() == player.GetParentCell();
+            const auto world = actor->GetWorldspace();
+            const bool localToPlayer = sameCell || (world && world == player.GetWorldspace());
+            const Json distance = localToPlayer ? Json(Round(actor->GetPosition().GetDistance(player.GetPosition()))) : Json(nullptr);
+            for (const auto& id : bases.at(base)) {
+                out[id].push_back({ { "refID", Hex(actor->GetFormID()) }, { "distance", distance },
+                    { "loaded", actor->Is3DLoaded() }, { "busy", actor->GetCurrentScene() != nullptr } });
+            }
+        }
+        return out;
     }, { .thread = Thread::Main });
 
     Register("World.crosshair", [](const Json& params) {

@@ -83,6 +83,15 @@ reset the fixture in seconds, and both take `setup` console commands to run once
 the stage and objectives, and `console_batch` for other setup and queries. Compare structured state; capture
 screenshots only for visual assertions. Finish with `game_stop`.
 
+- Use `osv_setup {story, sex?, hour?, flags?}` to bring the named cast to the player and set fixture prerequisites.
+- Use `osv_story {story, steps, until_beat}` to drive beats in one call. Omit `story` to continue the active run.
+- `osv_call` takes `operation`, `key` and optional `value`. For raw console `OSVCall check/start`, run
+  `prid 14` first so OStim VN can discover partners nearby. The tools do this automatically unless you supply `actor`.
+- Use `console_batch {commands: ["moveto player"], target: "<NPC ref ID>"}` to move an NPC.
+- Use `dialogue_start {ref_id: "<NPC ref ID>", sweep_popups: true}` and
+  `dialogue_topics {npc: "<NPC ref ID>", topic: "<text>", responses: false}` to check dialogue conditions.
+- Use `quick_state {flags: [...]}` to verify the fixture and `wait_game_time {hours: 24}` to advance game time.
+
 See the [tool reference](docs/skyrim-use.md#automatic-playtesting-with-agents) for the recipe and the response fields.
 
 ## Documentation

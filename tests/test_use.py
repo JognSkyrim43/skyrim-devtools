@@ -271,18 +271,18 @@ class UseTests(unittest.TestCase):
             h = Harness()
             await h.text("game_start", save="Fixture")
             socket = h.sockets[0]
-            lines = [f"condition {i}" for i in range(20)]
+            lines = ["Could not find referenced cell", *(f"GetStage >> {i}.00" for i in range(20))]
             socket.results["Console.execute"] = {"lines": lines}
             payload = json.loads(await h.text("console_batch",
                 commands=["COC Midden", "@0001C19F moveto player", "getstage Quest"]))
             travel, move, query = payload["results"]
-            self.assertEqual(travel["lines"], lines[-4:])
-            self.assertEqual(travel["omittedLines"], 16)
-            self.assertEqual((move["target"], move["omittedLines"]), ("0001C19F", 16))
+            self.assertEqual(travel["lines"], lines[:1])
+            self.assertEqual(travel["omittedLines"], 20)
+            self.assertEqual((move["target"], move["omittedLines"]), ("0001C19F", 20))
             self.assertEqual(query["lines"], lines)
             verbose = json.loads(await h.text("console_batch", commands=["coc Midden"], verbose=True))
             self.assertEqual(verbose["results"][0]["lines"], lines)
-            self.assertIn("16 earlier console lines omitted", await h.text("console", command="player.moveto 14"))
+            self.assertIn("20 condition traces omitted", await h.text("console", command="player.moveto 14"))
             await h.manager.stop()
         run(scenario())
 
@@ -982,18 +982,21 @@ class UseTests(unittest.TestCase):
             h = Harness()
             await h.text("game_start")
             socket = h.sockets[0]
-            with self.assertRaisesRegex(Exception, "updated DevTools DLL"):
-                await h.text("osv_call", operation="start", key="demo")
-            h.manager.methods["Console.executeWithoutSelection"] = {}
-            socket.results["Console.executeWithoutSelection"] = {"lines": ["OSVCall: StartScriptNearby(demo) = 2"]}
-            socket.results["Console.execute"] = {"lines": ["OSVCall: StartScriptWith(demo) = 3"]}
+            socket.results["Console.execute"] = [
+                {"lines": []}, {"lines": ["OSVCall: StartScriptNearby(demo) = 2"]}]
             nearby = json.loads(await h.text("osv_call", operation="start", key="demo"))
-            selected = json.loads(await h.text("osv_call", operation="start", key="demo", cast="selected"))
-            self.assertEqual((nearby["value"], nearby["cast"]), (2, "nearby"))
-            self.assertEqual((selected["value"], selected["cast"]), (3, "selected"))
+            self.assertEqual((nearby["value"], nearby["cast"], nearby["explicitActorRefs"]), (2, "nearby", []))
             self.assertEqual(socket.calls[-2:], [
-                ("Console.executeWithoutSelection", {"command": "OSVCall start demo"}),
+                ("Console.execute", {"command": "prid 14", "target": "none"}),
                 ("Console.execute", {"command": "OSVCall start demo", "target": "none"})])
+
+            h.manager.methods["Console.selection"] = {}
+            socket.results["Console.execute"] = {"lines": ["OSVCall: StartScriptWith(demo) = 3"]}
+            selected = json.loads(await h.text("osv_call", operation="start", key="demo", actor="0x1c19f"))
+            self.assertEqual((selected["value"], selected["cast"], selected["explicitActorRefs"]),
+                             (3, "explicit", ["0001C19F"]))
+            self.assertEqual(socket.calls[-1], (
+                "Console.execute", {"command": "OSVCall start demo", "target": "none", "selection": "0001C19F"}))
             await h.manager.stop()
         run(scenario())
 

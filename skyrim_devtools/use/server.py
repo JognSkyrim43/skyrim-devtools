@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import base64
+from collections import Counter
 import contextlib
 import json
 import math
@@ -15,7 +16,7 @@ import time
 
 from mcp.server.fastmcp import FastMCP, Image
 
-from . import capture, combat, flows, modtest, ostim, perception, profile_tools, saves
+from . import capture, combat, flows, modtest, ostim, perception, playtest, profile_tools, saves
 from .alerts import AlertBoard
 from .focus import focus_game
 from .manager import STUCK_CODE, GameError, GameManager, input_ready
@@ -45,17 +46,23 @@ FPS_WARN = 30.0
 P99_WARN_MS = 100.0
 CONSOLE_TARGET = r"player|selected|none|(?:0[xX])?[0-9A-Fa-f]{1,8}"
 TUTORIAL_MENU = "Tutorial Menu"
-TRAVEL_COMMAND = re.compile(r"(?:(?:player|(?:0x)?[0-9a-f]{1,8})\.)?(?:coc|centeroncell|moveto)\b", re.I)
-TRAVEL_OUTPUT_TAIL = 4
 
 
 def compact_travel_output(result, verbose):
-    if verbose:
-        return result
-    lines = result.get("lines") or []
-    if len(lines) > TRAVEL_OUTPUT_TAIL:
-        return {**result, "lines": lines[-TRAVEL_OUTPUT_TAIL:], "omittedLines": len(lines) - TRAVEL_OUTPUT_TAIL}
-    return result
+    lines, omitted = playtest.console_output(result.get("command", ""), result.get("lines") or [], raw=verbose)
+    return {**result, "lines": lines, **({"omittedLines": omitted} if omitted else {})}
+
+
+class SkyrimMCP(FastMCP):
+    async def call_tool(self, name, arguments):
+        tool = self._tool_manager.get_tool(name)
+        if tool:
+            properties = tool.parameters.get("properties", {})
+            unknown = arguments.keys() - properties.keys()
+            if unknown:
+                raise GameError(f"{name}: unknown arguments {', '.join(sorted(unknown))}. "
+                                f"Valid arguments: {', '.join(properties) or '(none)'}")
+        return await super().call_tool(name, arguments)
 
 
 def perf_verdict(stats, hitches, seconds):
@@ -250,9 +257,9 @@ def build_server(manager, recorder=None, board=None):
             with contextlib.suppress(Exception):
                 await manager.stop()
 
-    mcp = FastMCP("skyrim-use", instructions=INSTRUCTIONS, lifespan=lifespan)
+    mcp = SkyrimMCP("skyrim-use", instructions=INSTRUCTIONS, lifespan=lifespan)
     recorder.instrument(mcp, board)
-    ostim_wait = ostim.register(mcp, manager)
+    console_lock = asyncio.Lock()
 
     async def native(method, **params):
         """Call a method that may be missing from the running plugin build."""
@@ -385,7 +392,30 @@ def build_server(manager, recorder=None, board=None):
         status["daemon"] = daemon_state()
         return dumps(status)
 
-    console_lock = asyncio.Lock()
+    wait_clock = playtest.game_clock(native, manager)
+    ostim_wait, read_flags = ostim.register(mcp, manager, native, console_lock, wait_clock)
+
+    @mcp.tool()
+    async def wait_game_time(hours: float | None = None, until_hour: float | None = None,
+                             timescale: float = 1000, timeout_s: float = 120) -> str:
+        """Run the engine clock forward by hours or to the next occurrence of until_hour (0?24).
+        Temporarily raises the timescale, verifies GameDaysPassed, and returns the reached day and hour."""
+        return dumps(await wait_clock(hours, until_hour, timescale, timeout_s))
+
+    @mcp.tool()
+    async def quick_state(flags: list[str] | None = None) -> str:
+        """Player sex, cell, worldspace and location ancestry IDs, day/hour, console selection, open menus
+        and current message box. flags optionally reads a list of OStim VN flags. Requires an updated DLL."""
+        player, clock, selection, snapshot, box = await asyncio.gather(
+            native("Player.state"), native("Game.time"), native("Console.selection"),
+            native("Events.snapshot"), native("UI.messageBox"))
+        result = {key: player.get(key) for key in ("sex", "cell", "worldspace", "pos", "locationChain")}
+        result.update(time=clock, selectedRef=selection["refID"],
+                      openMenus=[menu["name"] for menu in snapshot.get("menus", [])],
+                      messageBox=box if box.get("open") else None)
+        if flags is not None:
+            result["flags"] = await read_flags(flags)
+        return dumps(result)
 
     async def run_console_batch(commands, target, verbose=False):
         """Run ordered console commands; stops at the first RPC failure and reports its index."""
@@ -410,9 +440,7 @@ def build_server(manager, recorder=None, board=None):
                 except GameError as error:
                     return {"ok": False, "results": results, "failedIndex": index, "error": str(error)}
                 step = {"command": command, "target": step_target, "lines": result["lines"]}
-                if TRAVEL_COMMAND.match(command.lstrip()):
-                    step = compact_travel_output(step, verbose)
-                results.append(step)
+                results.append(compact_travel_output(step, verbose))
         return {"ok": True, "results": results}
 
     # ---- observation --------------------------------------------------------------------------
@@ -442,31 +470,37 @@ def build_server(manager, recorder=None, board=None):
         return dumps(await manager.call("UI.closeMenu", name=name, wait=True))
 
     @mcp.tool()
-    async def console(command: str, target: str = "selected", verbose: bool = False) -> str:
+    async def console(command: str, target: str = "selected", verbose: bool = False, summary: bool = False) -> str:
         """Run a Skyrim console command and return the lines it printed. target: `selected` (the reference
         picked in the console, default), `player`, `none`, or a hex reference ID (requires the updated DLL).
-        Needs a loaded world. Travel commands keep the last four lines by default; verbose=true returns all."""
+        Needs a loaded world. Travel commands suppress condition traces; verbose=true returns all. summary=true returns JSON."""
         if not re.fullmatch(CONSOLE_TARGET, target):
             raise GameError("target is player, selected, none or a hex reference ID")
         async with console_lock:
             result = await manager.call("Console.execute", command=command, target=target)
-        if TRAVEL_COMMAND.match(command.lstrip()):
-            result = compact_travel_output(result, verbose)
+        result = compact_travel_output({**result, "command": command}, verbose)
+        if summary:
+            return dumps({**result, "target": target, "lineCount": len(result["lines"])})
         lines = result["lines"]
         if omitted := result.get("omittedLines"):
-            lines = [f"({omitted} earlier console lines omitted; use verbose=true)", *lines]
+            lines = [f"({omitted} condition traces omitted; use verbose=true)", *lines]
         return "\n".join(lines) or "(no output)"
 
     @mcp.tool()
-    async def console_batch(commands: list[str], target: str = "none", verbose: bool = False) -> str:
+    async def console_batch(commands: list[str], target: str = "none", verbose: bool = False,
+                            summary: bool = False) -> str:
         """Run 1-32 ordered console commands and return each one's output. A command can start with
         @player, @selected, @none or a hex reference ID such as @0001C1A6 to override target.
         Hex targets require the updated DLL. Use for setup and queries that need no wait
         between commands. Stops at the first RPC failure and reports the failed index and prior results.
-        Travel commands keep the last four lines by default; verbose=true returns all lines. Pass
+        Travel commands suppress condition traces; verbose=true returns all lines. summary=true adds counts. Pass
         @<ref> moveto player to target a reference directly. Skyrim can print command errors as ordinary
         output, so check each result when asserting a change."""
-        return dumps(await run_console_batch(commands, target, verbose))
+        result = await run_console_batch(commands, target, verbose)
+        if summary:
+            result["lineCount"] = sum(len(step["lines"]) for step in result["results"])
+            result["omittedLines"] = sum(step.get("omittedLines", 0) for step in result["results"])
+        return dumps(result)
 
     # ---- input --------------------------------------------------------------------------------
 
@@ -750,15 +784,21 @@ def build_server(manager, recorder=None, board=None):
     # ---- generic ------------------------------------------------------------------------------
 
     @mcp.tool()
-    async def rpc_methods(pattern: str = "") -> str:
+    async def rpc_methods(pattern: str = "", limit: int | None = None, summary: bool = False) -> str:
         """List native methods with their threads and timeouts. pattern is a case-insensitive substring of
-        the method name (for example "Papyrus."). Use with rpc_call to reach features without a curated tool."""
+        the method name. limit caps the sorted matches. summary=true returns counts and matching names."""
         if not manager.alive:
             raise GameError(f"no game is running (phase: {manager.phase}); call game_start first")
         await manager.status()
         needle = pattern.casefold()
-        return dumps(sorted((m for m in manager.methods.values() if needle in m["name"].casefold()),
-                            key=lambda m: m["name"]))
+        if limit is not None and limit < 0:
+            raise GameError("limit must be nonnegative")
+        matches = sorted((m for m in manager.methods.values() if needle in m["name"].casefold()),
+                         key=lambda m: m["name"])
+        if summary:
+            names = [method["name"] for method in matches[:limit]]
+            return dumps({"matched": len(matches), "methods": names})
+        return dumps(matches[:limit])
 
     @mcp.tool()
     async def rpc_call(method: str, params: dict | None = None, timeout_s: float | None = None) -> str:
@@ -915,6 +955,12 @@ def build_server(manager, recorder=None, board=None):
         if sweep and kind != "auto":
             raise GameError("sweep requires kind=auto")
         return dumps(await dismiss_popup_sweep() if sweep else await dismiss_popup(kind))
+
+    @mcp.tool()
+    async def sweep_popups(limit: int = 4) -> str:
+        """Clear known message-box prompts, engine cancel actions and single acknowledgements.
+        Uses Here for the story start prompt. Returns each prompt and its button, or the blocking box."""
+        return dumps(await playtest.sweep_message_boxes(native, limit))
 
     quest_check = flows.register(mcp, native, manager, dismiss_popup_sweep)
 
@@ -1098,15 +1144,40 @@ def build_server(manager, recorder=None, board=None):
     async def dialogue_start(ref_id: str | None = None, wait: bool = False, skip: bool = False,
                              timeout_ms: int | None = None, quest: str | None = None,
                              topic: str | None = None, readiness_timeout_s: float = 5,
-                             max_distance: float | None = None) -> str:
+                             max_distance: float | None = None, refId: str | None = None,
+                             npc: str | None = None, sweep_popups: bool = False) -> str:
         """Wait for a loaded, reachable NPC with a settled package, activate, and verify Dialogue Menu
-        ownership. Defaults to the nearest living NPC. wait=true also returns the greeting and first topics.
+        ownership. ref_id (alias refId) is a hex placed reference ID. npc takes a name or hex reference ID.
+        Omit both for the nearest living NPC. wait=true returns the greeting and first topics.
+        sweep_popups=true clears supported message boxes before activation.
         On failure, optional quest and topic substrings report matching records and passing conditions."""
+        if sum(value is not None for value in (ref_id, refId, npc)) > 1:
+            raise GameError("supply one of ref_id, refId or npc")
+        supplied = ref_id if ref_id is not None else refId
+        if supplied is not None:
+            ref_id = playtest.ref_id(supplied)
+            if not ref_id or ref_id == "00000000":
+                raise GameError("ref_id (alias refId) must be a hex placed reference ID; use npc for a name")
+        if npc is not None:
+            ref_id = playtest.ref_id(npc)
+            if ref_id is None:
+                if not npc.strip():
+                    raise GameError("npc must be a nonempty name or hex placed reference ID")
+                nearby = await native("World.nearby", radius=flows.SEARCH_RADIUS, types=["actor"], limit=200)
+                actor = flows.pick_actor(nearby["refs"], npc)
+                if not actor:
+                    return dumps({"opened": False, "reason": "npc-not-found", "npc": npc})
+                ref_id = actor["refID"]
+        popups = await playtest.sweep_message_boxes(native, 4) if sweep_popups else None
+        if popups and not popups["ok"]:
+            return dumps({"opened": False, "reason": "popup-blocking", "popups": popups})
         event_cursor = manager.event_total
         if wait and manager.methods and not manager.has_method("Dialogue.waitIdle"):
             raise GameError(UNAVAILABLE.format("Dialogue.waitIdle"))
         state = await native("Dialogue.state")
         result = await flows.open_dialogue(manager, native, ref_id, readiness_timeout_s, max_distance, state)
+        if popups is not None:
+            result["popups"] = popups
         if wait and result.get("opened"):
             result["dialogue"] = await native("Dialogue.waitIdle", timeoutMs=timeout_ms, skip=skip, since=state.get("cursor"))
         if not result.get("opened") and (quest or topic) and (ref_id or result.get("refId")):
@@ -1206,17 +1277,21 @@ def build_server(manager, recorder=None, board=None):
 
     @mcp.tool()
     async def papyrus_log(since: int | None = None, level: str | None = None, limit: int | None = 50,
-                          contains: str | None = None, pattern: str | None = None) -> str:
+                          contains: str | None = None, pattern: str | None = None, summary: bool = False) -> str:
         """Papyrus errors, warnings and Debug.Trace output. Pass lastSeq as since for new lines; level is
         the minimum severity (default info). pattern (or contains) is a case-sensitive literal substring
-        of the log text. Returns the newest limit matches (default 50)."""
+        of the log text. Returns the newest limit matches (default 50). summary=true gives counts for that slice."""
         if pattern is not None and contains is not None and pattern != contains:
             raise GameError("pattern and contains must agree when both are provided")
         limit = 50 if limit is None else limit
         if limit < 0:
             raise GameError("limit must be nonnegative")
         substring = pattern if pattern is not None else contains
-        return dumps(await native("Papyrus.log", since=since, level=level, limit=limit, contains=substring))
+        result = await native("Papyrus.log", since=since, level=level, limit=limit, contains=substring)
+        if summary:
+            lines = result.pop("lines")
+            result.update(lineCount=len(lines), severityCounts=Counter(line["severity"] for line in lines))
+        return dumps(result)
 
     capture.register(mcp, manager, recorder)
     combat.register(mcp, native, manager)

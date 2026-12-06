@@ -136,6 +136,9 @@ DEVTOOLS_MODULE(StatePlayer)
         if (const auto race = player.GetRace()) {
             out["race"] = Name(race->GetName());
         }
+        if (const auto base = player.GetActorBase()) {
+            out["sex"] = base->IsFemale() ? "female" : "male";
+        }
         out["level"] = player.GetLevel();
         out["pos"] = Vec3(player.GetPosition());
         out["rotDeg"] = Json{ { "yaw", Round(std::fmod(player.GetAngleZ() * radiansToDegrees + 360.0f, 360.0f)) },
@@ -150,6 +153,12 @@ DEVTOOLS_MODULE(StatePlayer)
         if (const auto location = player.GetCurrentLocation()) {
             out["location"] = Name(location->GetName());
         }
+        auto locations = Json::array();
+        for (auto location = player.GetCurrentLocation(); location && locations.size() < 32;
+             location = location->parentLoc) {
+            locations.push_back({ { "formID", Hex(location->GetFormID()) }, { "name", Name(location->GetName()) } });
+        }
+        out["locationChain"] = std::move(locations);
         out["health"] = stat(RE::ActorValue::kHealth);
         out["magicka"] = stat(RE::ActorValue::kMagicka);
         out["stamina"] = stat(RE::ActorValue::kStamina);

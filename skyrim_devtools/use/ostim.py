@@ -8,7 +8,8 @@ import time
 from urllib.request import ProxyHandler, build_opener
 from uuid import uuid4
 
-from .manager import GameError
+from . import playtest, story_driver
+from .manager import GameError, input_ready
 
 META = re.compile(r"scene start \(thread (\d+)\): metadata \[([^]]*)\]")
 VERSION = re.compile(r"scene start \(thread (\d+)\): story (\S+) plays its version (\S+)")
@@ -25,8 +26,8 @@ def call_pattern(operation, key):
     key = re.escape(key or "")
     forms = {
         "flag": rf"flag {key} = (?P<value>-?\d+)",
-        "check": rf'CheckScript(?:Nearby)?\({key}\) = "(?P<value>.*)"',
-        "start": rf"StartScript(?:Nearby|With)?\({key}\) = (?P<value>-?\d+)",
+        "check": rf'(?P<function>CheckScript(?:Nearby)?)\({key}\) = "(?P<value>.*)"',
+        "start": rf"(?P<function>StartScript(?:Nearby|With)?)\({key}\) = (?P<value>-?\d+)",
         "choice": rf"last choice in {key}: '(?P<value>.*)'",
         "version": rf'GetScriptVersion\({key}\) = "(?P<value>.*)"',
         "playing": r"playing: '(?P<value>[^']*)'(?: \(story '(?P<story>[^']*)'\))?",
@@ -135,26 +136,39 @@ class SceneLog:
                 and (thread_id is None or thread_id == scene["thread"]))
 
 
-def register(mcp, manager):
+def register(mcp, manager, native, console_lock, wait_clock):
     calls = asyncio.Lock()
+    story_actions = asyncio.Lock()
 
-    async def console_result(command, operation, parse, timeout_s, nearby=False):
+    async def console_result(command, operation, parse, timeout_s, selection=None, selection_out=None):
         log = getattr(manager.host, "ostim_log_path", None) or manager.config.get("ostimLog")
         async with calls:
             path = Path(log) if log else None
             before = path.stat() if path and path.is_file() else None
             offset = before.st_size if before else 0
-            if nearby:
-                if manager.methods and not manager.has_method("Console.executeWithoutSelection"):
-                    raise GameError("nearby cast requires the updated DevTools DLL; cast=selected uses the current selection")
-                result = await manager.call("Console.executeWithoutSelection", command=command, retry_on_disconnect=False)
-            else:
-                result = await manager.call("Console.execute", command=command, target="none", retry_on_disconnect=False)
+            async with console_lock:
+                params = {"command": command, "target": "none"}
+                if selection is not None:
+                    if manager.has_method("Console.selection"):
+                        params["selection"] = selection
+                    else:
+                        if selection != "00000014":
+                            actor = await native("Ref.get", refID=selection)
+                            if actor.get("type") != "actor":
+                                raise GameError("actor must be a placed NPC reference ID")
+                        pick = "14" if selection == "00000014" else selection
+                        await native("Console.execute", command=f"prid {pick}", target="none",
+                                     retry_on_disconnect=False)
+                if selection_out is not None:
+                    selection_out["selectedRef"] = selection
+                    if selection is None and manager.has_method("Console.selection"):
+                        selection_out["selectedRef"] = (await native("Console.selection"))["refID"]
+                result = await native("Console.execute", retry_on_disconnect=False, **params)
             for line in result.get("lines", []):
                 if (parsed := parse(line.strip())) is not None:
-                    return json.dumps(parsed)
+                    return parsed
             if path is None:
-                return json.dumps({"ok": False, "reason": "ostim-log-not-configured", "operation": operation})
+                return {"ok": False, "reason": "ostim-log-not-configured", "operation": operation}
             deadline = time.monotonic() + max(0, min(timeout_s, 30))
             while True:
                 try:
@@ -162,50 +176,72 @@ def register(mcp, manager):
                         current = path.stat()
                         if ((before and (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino)) or
                                 current.st_size < offset):
-                            return json.dumps({"ok": False, "reason": "log-replaced", "operation": operation})
+                            return {"ok": False, "reason": "log-replaced", "operation": operation}
                         handle.seek(offset)
                         for line in handle:
                             if not line.endswith(b"\n"):
                                 break
                             offset += len(line)
                             if (parsed := parse(line.decode("utf-8", errors="replace").rstrip())) is not None:
-                                return json.dumps(parsed)
+                                return parsed
                 except FileNotFoundError:
                     pass
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    return json.dumps({"ok": False, "reason": "osv-call-result-timeout", "operation": operation})
+                    return {"ok": False, "reason": "osv-call-result-timeout", "operation": operation}
                 await asyncio.sleep(min(0.1, remaining))
 
-    @mcp.tool()
-    async def osv_call(operation: str, key: str | None = None, value: int | None = None,
-                       timeout_s: float = 5, cast: str | None = None) -> str:
-        """Call OStim VN and return its structured result. Operations are flag, check, start, choice,
-        playing and version. check/start default to cast=nearby, temporarily neutralizing any selected
-        console partner so OStim VN can discover the full nearby cast. cast=selected uses the current
-        console selection. key is a story or flag ID; value sets a signed flag. Asynchronous Papyrus
-        replies come from the OStim VN log."""
+    async def call_osv(operation, key=None, value=None, timeout_s=5, cast=None, actor=None):
         if operation not in {"flag", "check", "start", "choice", "playing", "version"}:
             raise GameError("operation must be flag, check, start, choice, playing or version")
         if (operation == "playing" and key is not None or
                 operation != "playing" and (key is None or not COMMAND_ID.fullmatch(key))):
-            raise GameError("supply a story or flag ID for this operation; playing takes no key")
+            raise GameError("key must be a story or flag ID; playing takes no key")
         if value is not None and (operation != "flag" or not -(2**31) <= value < 2**31):
             raise GameError("value is a signed 32-bit integer for the flag operation")
-        if cast is not None and (operation not in {"check", "start"} or cast not in {"nearby", "selected"}):
+        casting = operation in {"check", "start"}
+        if cast is not None and (not casting or cast not in {"nearby", "selected"}):
             raise GameError("cast is nearby or selected, and applies to check/start")
-        nearby = operation in {"check", "start"} and cast != "selected"
+        if actor is not None and (not casting or cast is not None or
+                                  playtest.ref_id(actor) in {None, "00000000", "00000014"}):
+            raise GameError("actor is a hex NPC reference ID for check/start; supply actor or cast")
+        selection = None
+        selection_out = {}
+        if casting and cast != "selected":
+            selection = playtest.ref_id(actor) if actor is not None else "00000014"
         pattern = call_pattern(operation, key)
 
         def parse(line):
             if match := pattern.search(line):
                 result = call_result(operation, key, match)
-                if operation in {"check", "start"}:
-                    result["cast"] = "nearby" if nearby else "selected"
+                if casting:
+                    nearby = match["function"].endswith("Nearby")
+                    selected = selection_out.get("selectedRef")
+                    result["cast"] = "nearby" if nearby else "explicit" if actor else "selected"
+                    result["explicitActorRefs"] = [] if nearby else [selected] if selected else None
                 return result
 
         command = " ".join(str(part) for part in ("OSVCall", operation, key, value) if part is not None)
-        return await console_result(command, operation, parse, timeout_s, nearby=nearby)
+        result = await console_result(command, operation, parse, timeout_s, selection, selection_out if casting else None)
+        return {**result, **selection_out}
+
+    @mcp.tool()
+    async def osv_call(operation: str, key: str | None = None, value: int | None = None,
+                       timeout_s: float = 5, cast: str | None = None, actor: str | None = None) -> str:
+        """Structured OSVCall result. operation is flag, check, start, choice, playing or version.
+        key is a story or flag ID; value sets a signed flag. check/start select the player to discover
+        nearby cast by default. actor selects a placed NPC by hex ref ID; cast=selected reuses the selection.
+        The reply reports the console selection and any explicit partner passed to OStim VN."""
+        return json.dumps(await call_osv(operation, key, value, timeout_s, cast, actor))
+
+    async def read_flags(flags):
+        if len(flags) > 32 or any(not COMMAND_ID.fullmatch(key) for key in flags):
+            raise GameError("flags takes up to 32 valid OStim VN flag IDs")
+        result = {}
+        for key in dict.fromkeys(flags):
+            flag = await call_osv("flag", key)
+            result[key] = flag["value"] if flag["ok"] else {"error": flag["reason"]}
+        return result
 
     async def vn_command(operation, timeout_s, arg=None):
         ticket = uuid4().hex
@@ -223,7 +259,7 @@ def register(mcp, manager):
                 return result
 
         command = " ".join(str(part) for part in ("OSVCall", operation, arg, ticket) if part is not None)
-        return await console_result(command, operation, parse, timeout_s)
+        return json.dumps(await console_result(command, operation, parse, timeout_s))
 
     @mcp.tool()
     async def vn_state(timeout_s: float = 5) -> str:
@@ -253,21 +289,29 @@ def register(mcp, manager):
             raise GameError("fixture must be short or long")
         return await vn_command("refusal", timeout_s, fixture)
 
-    @mcp.tool()
-    async def osv_cast_preflight(story: str, radius: float = 2000,
-                                 explicit_character_ids: list[str] | None = None) -> str:
-        """Read OStim VN's live script and nearby actor catalogs. Show each version's declared roles and
-        pairing, the full nearby cast, and which named roles are absent nearby or from the supplied explicit
-        character IDs. This helps explain an incomplete explicit cast before calling OSVCall check/start.
-        Requires the OStim VN web server on this machine (config ostimWebPort, default 8790)."""
+    def web_port():
         if not manager.alive:
-            raise GameError("a live game is required for OStim cast preflight")
+            raise GameError("a live game is required for OStim VN's cast catalog")
         default_port = 8790 if getattr(manager.host, "ostim_log_path", None) else None
         port = manager.config.get("ostimWebPort", default_port)
         if port is None:
             raise GameError("configure ostimWebPort for the local or forwarded OStim VN web server")
         if type(port) is not int or not 1 <= port <= 65535:
-            raise GameError("ostimWebPort must be 1?65535")
+            raise GameError("ostimWebPort must be between 1 and 65535")
+        return port
+
+    async def actor_refs(versions):
+        # Keep old catalogs available when the connected DLL cannot resolve placed references.
+        ids = list(dict.fromkeys(role["characterId"] for version in versions for role in version["roles"]
+                                 if role["characterId"] and "|" in role["characterId"]))
+        return await native("World.actorRefs", characterIDs=ids) if ids else {}
+
+    @mcp.tool()
+    async def osv_cast_preflight(story: str, radius: float = 2000,
+                                 explicit_character_ids: list[str] | None = None) -> str:
+        """Show OStim VN's declared roles, pairing, nearby cast and missing roles. A recent DevTools DLL
+        also reports placed references by character ID in castRefs. Requires OStim VN's local web server."""
+        port = web_port()
         radius = max(100, min(radius, 20000))
         try:
             scripts, actors = await asyncio.gather(asyncio.to_thread(web_read, port, "scripts"),
@@ -295,8 +339,10 @@ def register(mcp, manager):
                 version["explicitCountMatches"] = count == explicit_count if count is not None else None
                 version["missingFromExplicitCast"] = [role for role in required
                                                       if role["characterId"].casefold() not in explicit]
-        return json.dumps({"ok": bool(versions), "story": story, "versions": versions,
-                           "discoveredCast": actors, "radius": radius})
+        result = {"ok": bool(versions), "story": story, "versions": versions, "discoveredCast": actors, "radius": radius}
+        if manager.has_method("World.actorRefs"):
+            result["castRefs"] = await actor_refs(versions)
+        return json.dumps(result)
 
     @mcp.tool()
     async def ostim_wait(action: str, story: str | None = None, version: str | None = None,
@@ -359,4 +405,135 @@ def register(mcp, manager):
                                    "state": hit, "waitedMs": round(elapsed * 1000)})
             await asyncio.sleep(min(0.15, max(0, deadline - time.monotonic())))
 
-    return ostim_wait
+    @mcp.tool()
+    async def osv_setup(story: str, version: str | None = None, sex: str | None = None,
+                        hour: float | None = None, flags: dict[str, int] | None = None,
+                        cast_refs: dict[str, str] | None = None) -> str:
+        """Prepare named story cast, optional player sex, forward-only hour and flags without starting the story.
+        Moves existing NPC refs to the player and selects the player. version picks an alternate script;
+        cast_refs maps character IDs to placed hex references when an identity has multiple live actors.
+        Reports missing or ambiguous cast before mutation. Requires the OStim VN web server and updated DLL."""
+        if sex not in {None, "female", "male"}:
+            raise GameError("sex must be female or male")
+        if hour is not None and not 0 <= hour < 24:
+            raise GameError("hour must be at least 0 and less than 24")
+        flags = flags or {}
+        if len(flags) > 32 or any(not COMMAND_ID.fullmatch(key) or not -(2**31) <= value < 2**31
+                                  for key, value in flags.items()):
+            raise GameError("flags maps up to 32 valid flag IDs to signed 32-bit integers")
+        if not manager.has_method("Console.selection"):
+            raise GameError("osv_setup requires the updated DevTools DLL")
+        overrides = {key.casefold(): playtest.ref_id(value) for key, value in (cast_refs or {}).items()}
+        if any(value in {None, "00000000", "00000014"} for value in overrides.values()):
+            raise GameError("cast_refs values must be hex placed NPC reference IDs")
+
+        async with story_actions:
+            try:
+                scripts = await asyncio.to_thread(web_read, web_port(), "scripts")
+            except (OSError, ValueError) as error:
+                raise GameError(f"OStim VN script catalog unavailable: {error}") from error
+            versions = cast_requirements(scripts, story)
+            entry = next((item for item in versions if item["version"] == (version or story)), None)
+            if not entry:
+                return json.dumps({"ok": False, "reason": "story-version-not-found", "story": story,
+                                   "versions": [item["version"] for item in versions]})
+            refs = await actor_refs([entry])
+            if overrides.keys() - {key.casefold() for key in refs}:
+                raise GameError("cast_refs keys must be character IDs in the selected version")
+            selected, missing = playtest.choose_cast(entry["roles"], refs, overrides)
+            result = {"ok": not missing, "story": story, "version": entry["version"], "castRefs": selected,
+                      "missingCast": missing, "moved": {}, "flags": {}}
+            if missing:
+                return json.dumps(result)
+            state = await native("Events.snapshot")
+            if not input_ready(state):
+                raise GameError("osv_setup needs a playable world")
+            if hour is not None:
+                clock = await wait_clock(until_hour=hour)
+                result["clock"] = clock
+                if not clock["ok"]:
+                    return json.dumps({**result, "ok": False, "reason": "time-setup-failed"})
+            options = {"loadEpoch": state.get("loadEpoch"), "retry_on_disconnect": False}
+            async with console_lock:
+                if sex is not None:
+                    live = await native("Player.state")
+                    if "sex" not in live:
+                        raise GameError("sex needs the updated DevTools DLL")
+                    if live["sex"] != sex:
+                        await native("Console.execute", command="player.sexchange", target="none", **options)
+                    result["sex"] = (await native("Player.state"))["sex"]
+                    if result["sex"] != sex:
+                        return json.dumps({**result, "ok": False, "reason": "sexchange-not-observed"})
+                for character, ref in selected.items():
+                    reply = await native("Console.execute", command="moveto player", target=ref, **options)
+                    lines, _ = playtest.console_output("moveto player", reply["lines"])
+                    result["moved"][character] = {"refID": ref, "lines": lines}
+                await native("Console.execute", command="prid 14", target="none", **options)
+                result["selectedRef"] = (await native("Console.selection"))["refID"]
+
+            if selected:
+                deadline = time.monotonic() + 2
+                while True:
+                    live = await actor_refs([entry])
+                    for character, move in result["moved"].items():
+                        match = next((item for item in live.get(character, []) if item["refID"] == move["refID"]), {})
+                        distance = match.get("distance")
+                        move["distance"] = distance
+                        move["arrived"] = bool(match.get("loaded")) and distance is not None and distance <= 200
+                    if all(move["arrived"] for move in result["moved"].values()) or time.monotonic() >= deadline:
+                        break
+                    await asyncio.sleep(0.1)
+            if (result["selectedRef"] != "00000014" or
+                    any(not move["arrived"] for move in result["moved"].values())):
+                return json.dumps({**result, "ok": False, "reason": "cast-or-selection-not-ready"})
+            for key, value in flags.items():
+                flag = await call_osv("flag", key, value)
+                result["flags"][key] = flag.get("value") if flag["ok"] else {"error": flag["reason"]}
+                result["ok"] &= flag["ok"]
+            return json.dumps(result)
+
+    @mcp.tool()
+    async def osv_story(story: str | None = None, actor: str | None = None, steps: list[str] | None = None,
+                        until_beat: str | None = None, max_steps: int = 40, timeout_s: float = 25) -> str:
+        """Start an OStim VN story or drive an active one. actor is an optional placed hex NPC ref.
+        steps are "next" or "choose <index>" (zero based). until_beat repeats Next, up to max_steps,
+        and stops at choices. Returns beat acknowledgements from OStimVN.log without screenshots."""
+        steps = [step.strip() for step in steps or []]
+        if len(steps) > 200 or any(not story_driver.STEP.fullmatch(step) or
+                                   step.startswith("choose ") and int(step.split()[1]) >= 2**31 for step in steps):
+            raise GameError('steps takes up to 200 entries of "next" or "choose <index>"')
+        if not 1 <= max_steps <= 200 or not 0 < timeout_s <= 120:
+            raise GameError("max_steps must be 1?200 and timeout_s in (0, 120]")
+        if actor is not None and story is None:
+            raise GameError("actor requires story")
+
+        async with story_actions:
+            state = {"ok": True, "trail": []}
+            if story is not None:
+                cursor = json.loads(await ostim_wait("mark"))["cursor"]
+                started = await call_osv("start", story, timeout_s=timeout_s, actor=actor)
+                if not started.get("started"):
+                    state.update(ok=False, start=started)
+                    if started["ok"]:
+                        state["check"] = await call_osv("check", story, actor=actor)
+                    return json.dumps(state)
+                scene = json.loads(await ostim_wait("start", story=story, thread_id=started["value"],
+                                                    since=cursor, timeout_s=timeout_s))
+                state.update(start=started, scene=scene["state"], ok=scene["ok"])
+                if not state["ok"]:
+                    return json.dumps({**state, "reason": scene["reason"]})
+                state.update(story=story, version=scene["state"]["version"])
+                if until_beat and not steps:
+                    try:
+                        scripts = await asyncio.to_thread(web_read, web_port(), "scripts")
+                        state["beat"] = scripts.get(state["version"], {}).get("start")
+                    except (GameError, OSError, ValueError):
+                        pass
+            else:
+                playing = await call_osv("playing", timeout_s=timeout_s)
+                if not playing.get("value"):
+                    return json.dumps({**state, "ok": False, "reason": playing.get("reason", "no-active-story")})
+                state.update(story=playing.get("story") or playing["value"], version=playing["value"])
+            return json.dumps(await story_driver.drive_story(console_result, state, steps, until_beat, max_steps, timeout_s))
+
+    return ostim_wait, read_flags

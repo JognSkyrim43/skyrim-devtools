@@ -87,8 +87,11 @@ DEVTOOLS_MODULE(MenuMessageBox)
     }, { .thread = Thread::UI });
 
     Register("UI.messageBoxSelect", [](const Json& params) {
-        AllowOnly(params, { "index", "text" });
+        AllowOnly(params, { "index", "text", "messageText" });
         const auto box = Read();
+        if (params.contains("messageText") && Require<std::string>(params, "messageText") != box.text) {
+            throw RpcError(code::invalidParams, "The active message box changed before selection");
+        }
         const int index = menu::PickIndex(params, box.buttons, "button");
         RE::MessageBoxMenu::SelectOption(index);
         return Json{ { "answer", lastAnswer.load() }, { "selected", index }, { "text", box.buttons[index] }, { "messageText", box.text } };
