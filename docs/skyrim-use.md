@@ -1,5 +1,7 @@
 # skyrim-use: playtest Skyrim from Claude
 
+For blind College playtests, see [Naive College playtests](naive-playtest.md).
+
 `skyrim-use` is an MCP server (stdio) that drives the DevTools plugin described in
 [protocol.md](protocol.md). It starts the game on the Windows host, keeps one session alive across tool
 calls, and exposes menus, console, input, state queries and screenshots as tools an LLM can call.

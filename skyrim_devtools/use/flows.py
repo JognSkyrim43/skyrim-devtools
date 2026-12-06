@@ -82,11 +82,11 @@ async def resolve_actor(native, manager, npc):
     }
 
 
-async def walk_to_goal(native, manager, goal, timeout_s, *, load_epoch=None):
+async def walk_to_goal(native, manager, goal, timeout_s, *, load_epoch=None, route="local"):
     """Walk a reference or cell goal through load doors via Nav.goto and cancel on interruption."""
     session = manager.session_id
     deadline = time.monotonic() + timeout_s
-    trip = await native("Nav.goto", goal=goal, route="local", run=False, onCombat="stop",
+    trip = await native("Nav.goto", goal=goal, route=route, run=False, onCombat="stop",
                         onDialogue="stop", onMessageBox="stop", onMenu="stop", timeoutS=timeout_s,
                         loadEpoch=load_epoch, retry_on_disconnect=False)
     status = {}

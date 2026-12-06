@@ -70,7 +70,7 @@ namespace
 
 namespace devtools::quest
 {
-    std::vector<Target> CurrentTargets(const std::string& questText, bool pendingOnly)
+    std::vector<Target> CurrentTargets(const std::string& questText, bool pendingOnly, bool trackedOnly)
     {
         std::vector<Target> out;
         const auto handler = RE::TESDataHandler::GetSingleton();
@@ -104,7 +104,21 @@ namespace devtools::quest
                 }
             }
         }
+        // The engine's tracked set has already evaluated target conditions. Using objective
+        // records alone could expose a destination the compass never offered.
+        std::unordered_map<RE::TESQuest*, std::set<RE::TESQuestTarget*>> tracked;
+        if (trackedOnly) {
+            RE::BSSpinLockGuard lock(player->GetQuestTargetsLock());
+            for (const auto& [quest, targets] : player->GetQuestTargets()) {
+                if (targets) {
+                    tracked[quest].insert(targets->begin(), targets->end());
+                }
+            }
+        }
         for (const auto quest : quests) {
+            if (trackedOnly && (!quest->IsRunning() || !quest->IsActive())) {
+                continue;
+            }
             for (const auto objective : quest->objectives) {
                 if (!objective || !objective->targets) {
                     continue;
@@ -115,7 +129,7 @@ namespace devtools::quest
                 }
                 for (std::uint32_t i = 0; i < objective->numTargets; ++i) {
                     const auto target = objective->targets[i];
-                    if (!target) {
+                    if (!target || (trackedOnly && !tracked[quest].contains(target))) {
                         continue;
                     }
                     RE::ObjectRefHandle targetHandle;

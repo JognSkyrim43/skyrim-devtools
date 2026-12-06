@@ -34,6 +34,7 @@ namespace
         RE::TESWorldSpace* world = nullptr;     // goal worldspace for exterior goals
         double radius = 150.0;
         Json describe;
+        bool trackedOnly = false;
         std::string questText;
         bool questFinal = true;
     };
@@ -97,6 +98,7 @@ namespace
 
         RE::FormID door = 0;        // load door being used to change cells
         double doorActivated = 0.0;
+        bool trackedOnly = false;
         std::string questText;      // questTarget goals: which quest, re-resolved as the compass moves on
         bool questFinal = true;     // the goal reference is the quest target itself, not a door on the way
         bool questStale = false;    // a cell change happened and the target has not been re-resolved yet
@@ -925,7 +927,7 @@ namespace
         p.questRefreshed = now;
         std::vector<quest::Target> targets;
         try {
-            targets = quest::CurrentTargets(p.questText, true);
+            targets = quest::CurrentTargets(p.questText, true, p.trackedOnly);
         } catch (const RpcError&) {
             return false;
         }
@@ -2061,12 +2063,13 @@ namespace
             TargetRef(goal, ref);
             goal.describe = { { "refID", Hex(ref->GetFormID()) }, { "ref", DescribeRef(ref) } };
         } else if (spec.contains("questTarget")) {
-            AllowOnly(spec, { "questTarget", "radius" });
+            AllowOnly(spec, { "questTarget", "radius", "trackedOnly" });
+            goal.trackedOnly = Optional(spec, "trackedOnly", false);
             goal.kind = "questTarget";
             const auto& wanted = spec["questTarget"];
             const auto name = wanted.is_string() ? wanted.get<std::string>() : std::string();
             goal.questText = name;
-            const auto targets = quest::CurrentTargets(name, true);
+            const auto targets = quest::CurrentTargets(name, true, goal.trackedOnly);
             if (targets.empty()) {
                 throw RpcError(code::notFound, "No quest target to walk to" + (name.empty() ? std::string(" (no running quest has one)") : " for " + name));
             }
@@ -2224,6 +2227,7 @@ DEVTOOLS_MODULE(NavGoto)
         p.loadEpoch = state::epoch.load();
         p.goal = ResolveGoal(params.value("goal", Json::object()), player);
         p.questText = p.goal.questText;
+        p.trackedOnly = p.goal.trackedOnly;
         p.questFinal = p.goal.questFinal;
         p.questRefreshed = Now();
         p.activate = Optional<bool>(params, "activate", false);

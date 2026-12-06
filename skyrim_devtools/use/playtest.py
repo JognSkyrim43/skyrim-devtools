@@ -1,4 +1,4 @@
-﻿"""Small playtest helpers shared by the console, dialogue and OStim tools."""
+"""Small playtest helpers shared by the console, dialogue and OStim tools."""
 
 import asyncio
 import re
@@ -260,6 +260,7 @@ def bed_sleep(native, manager):
 
                 if time.monotonic() >= deadline:
                     return failure("sleep-menu-timeout")
+                await asyncio.sleep(0.3)  # Respect the vanilla menu input debounce.
                 before = await native("Game.time", retry_on_disconnect=False)
                 confirmed = await native("Sleep.confirm", hours=hours, **options)
                 while True:

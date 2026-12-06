@@ -8,6 +8,7 @@
 #include "methods.h"
 
 #include <MinHook.h>
+#include <RE/H/HUDNotifications.h>
 
 #include <algorithm>
 #include <chrono>
@@ -67,6 +68,41 @@ namespace
         auto* address = reinterpret_cast<void*>(target.address());
         return MH_CreateHook(address, reinterpret_cast<void*>(&HookedShow), reinterpret_cast<void**>(&originalShow)) == MH_OK &&
                MH_EnableHook(address) == MH_OK;
+    }
+
+    using QuestNoticeFn = bool (*)(RE::HUDNotifications*, RE::UIMessage*);
+    QuestNoticeFn originalQuestNotice = nullptr;
+
+    bool HookedQuestNotice(RE::HUDNotifications* hud, RE::UIMessage* message)
+    {
+        const auto count = hud->queue.size();
+        const auto handled = originalQuestNotice(hud, message);
+        for (auto i = count; i < hud->queue.size(); ++i) {
+            const auto& notice = hud->queue[i];
+            // The queue holds the localized status and expanded text the HUD displays.
+            constexpr auto start = static_cast<int>(RE::HUD_MESSAGE_TYPE::kQuestStarted);
+            constexpr auto end = static_cast<int>(RE::HUD_MESSAGE_TYPE::kObjectiveFailed);
+            const auto value = static_cast<int>(notice.type.get()) - (REL::Module::IsVR() ? 3 : 0);
+            if (value < start || value > end) {
+                continue;
+            }
+            auto objectives = Json::array();
+            for (const auto& objective : notice.objectives) {
+                objectives.push_back(objective.c_str());
+            }
+            std::lock_guard lock(noticeMutex);
+            RecordHud({ { "type", "questUpdate" }, { "text", notice.text.c_str() },
+                { "status", notice.status.c_str() }, { "objectives", std::move(objectives) } });
+        }
+        return handled;
+    }
+
+    bool InstallQuestNoticeHook()
+    {
+        const REL::Relocation<std::uintptr_t> vtable{ RE::VTABLE_HUDNotifications[0] };
+        auto* address = reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t*>(vtable.address())[2]);
+        return MH_CreateHook(address, reinterpret_cast<void*>(&HookedQuestNotice),
+                   reinterpret_cast<void**>(&originalQuestNotice)) == MH_OK && MH_EnableHook(address) == MH_OK;
     }
 
     std::string SpeakerName(RE::ObjectRefHandle handle)
@@ -153,6 +189,7 @@ DEVTOOLS_MODULE(MenuEvents)
     events::Declare("subtitle", "A subtitle appeared: {speaker, text}");
     const bool hooked = InstallHook();
     SetCapability("hudEvents", hooked);
+    SetCapability("questHudEvents", InstallQuestNoticeHook());
     OnSkseMessage([](SKSE::MessagingInterface::Message& message) {
         if (message.type == SKSE::MessagingInterface::kDataLoaded) {
             // Post-dialogue refusals may use the general subtitle channel, like ambient NPC speech.

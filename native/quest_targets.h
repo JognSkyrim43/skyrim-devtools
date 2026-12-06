@@ -21,5 +21,5 @@ namespace devtools::quest
 
     // Targets of the displayed objectives of the quest named by editor id, form id or display name
     // (empty: every running quest), the tracked quest first. Throws notFound for an unknown quest.
-    std::vector<Target> CurrentTargets(const std::string& quest, bool pendingOnly);
+    std::vector<Target> CurrentTargets(const std::string& quest, bool pendingOnly, bool trackedOnly = false);
 }

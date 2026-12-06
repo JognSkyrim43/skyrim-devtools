@@ -41,6 +41,7 @@ namespace
     struct Topic
     {
         int index = 0;
+        int nativeIndex = 0;
         std::string text;
         bool neverSaid = false;
         std::string topicId;
@@ -60,6 +61,7 @@ namespace
     {
         bool open = false;
         bool menuOpenFlag = false;
+        bool topicsFromMenu = false;
         bool speaking = false;
         bool transition = false;
         bool selectable = false;
@@ -148,13 +150,51 @@ namespace
             int index = 0;
             for (const auto* dialogue : *manager.dialogueList) {
                 if (dialogue) {
-                    topics.push_back({ index, dialogue->topicText.c_str() ? dialogue->topicText.c_str() : "", dialogue->neverSaid,
+                    topics.push_back({ index, index, dialogue->topicText.c_str() ? dialogue->topicText.c_str() : "", dialogue->neverSaid,
                         Hex(dialogue->parentTopic), Hex(dialogue->parentTopicInfo) });
                 }
                 ++index;
             }
         }
         return topics;
+    }
+
+    // The movie owns the displayed order and can relabel/reorder topics supplied by mods.
+    // topicIndex is the engine index the movie passes to TopicClicked, not the displayed row.
+    std::optional<std::vector<Topic>> MovieTopics(RE::UI& ui, const std::vector<Topic>& native)
+    {
+        const auto menu = ui.GetMenu(dialogueMenu);
+        if (!menu || !menu->uiMovie) {
+            return std::nullopt;
+        }
+        for (const auto* path : { "_root.DialogueMenu_mc.TopicListHolder.List_mc.entryList",
+                 "_root.DialogueMenu_mc.TopicList.entryList", "_root.TopicList.entryList" }) {
+            RE::GFxValue entries;
+            if (!menu::Resolve(*menu->uiMovie, path, entries) || !entries.IsArray()) {
+                continue;
+            }
+            std::vector<Topic> topics;
+            for (std::uint32_t row = 0; row < entries.GetArraySize(); ++row) {
+                RE::GFxValue entry;
+                entries.GetElement(row, &entry);
+                const auto text = menu::Member(entry, "text");
+                if (!text.IsString() && !text.IsStringW()) {
+                    continue;
+                }
+                const auto index = menu::Member(entry, "topicIndex");
+                Topic topic;
+                topic.nativeIndex = index.IsNumber() ? static_cast<int>(index.GetNumber()) : -1;
+                const auto match = std::ranges::find(native, topic.nativeIndex, &Topic::nativeIndex);
+                if (match != native.end()) {
+                    topic = *match;
+                }
+                topic.index = static_cast<int>(topics.size());
+                topic.text = menu::StringOf(text);
+                topics.push_back(std::move(topic));
+            }
+            return topics;
+        }
+        return std::nullopt;
     }
 
     RE::ObjectRefHandle Speaker(const RE::MenuTopicManager& manager)
@@ -201,6 +241,10 @@ namespace
                 }
             }
             status.topics = NativeTopics(*manager);
+            if (auto displayed = MovieTopics(ui, status.topics)) {
+                status.topicsFromMenu = true;
+                status.topics = std::move(*displayed);
+            }
             status.selectable = status.overlay.empty() && !status.transition && !manager->shutMenu;
         }
         return status;
@@ -230,7 +274,7 @@ namespace
     {
         Json out{ { "open", status.open }, { "phase", status.Phase() }, { "selectable", status.selectable },
             { "speaker", status.speaker }, { "greeting", status.greeting }, { "waitingToAdvance", status.waitingToAdvance },
-            { "canSkip", status.canSkip }, { "topics", TopicsJson(status) } };
+            { "canSkip", status.canSkip }, { "topicsFromMenu", status.topicsFromMenu }, { "topics", TopicsJson(status) } };
         if (!status.overlay.empty()) {
             out["submenu"] = status.overlay;
         }
@@ -663,7 +707,11 @@ DEVTOOLS_MODULE(MenuDialogue)
         EnsureWatcher();
         MarkNow();
         // The menu's own TopicClicked handler, the one a player's click reaches through GameDelegate.
-        const bool called = menu::CallDelegate(*view, "TopicClicked", { RE::GFxValue(static_cast<double>(status.topics[pick].index)) });
+        const auto nativeIndex = status.topics[pick].nativeIndex;
+        if (nativeIndex < 0) {
+            throw RpcError(code::notReady, "This row is not a selectable dialogue topic yet");
+        }
+        const bool called = menu::CallDelegate(*view, "TopicClicked", { RE::GFxValue(static_cast<double>(nativeIndex)) });
         std::lock_guard lock(sharedMutex);
         if (called) {
             pickedAt = Clock::now();

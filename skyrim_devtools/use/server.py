@@ -16,7 +16,7 @@ import time
 
 from mcp.server.fastmcp import FastMCP, Image
 
-from . import capture, combat, flows, modtest, ostim, perception, playtest, profile_tools, saves
+from . import capture, combat, flows, modtest, ostim, perception, player_mode, playtest, profile_tools, saves, vanilla
 from .alerts import AlertBoard
 from .focus import focus_game
 from .manager import STUCK_CODE, GameError, GameManager, input_ready
@@ -62,6 +62,9 @@ class SkyrimMCP(FastMCP):
             if unknown:
                 raise GameError(f"{name}: unknown arguments {', '.join(sorted(unknown))}. "
                                 f"Valid arguments: {', '.join(properties) or '(none)'}")
+        mode = getattr(self, "player_mode", None)
+        if mode:
+            mode.check(name, arguments)
         return await super().call_tool(name, arguments)
 
 
@@ -244,20 +247,28 @@ def build_server(manager, recorder=None, board=None):
     recorder = recorder or Recorder()
     recorder.attach(manager)
     board = board or AlertBoard(write=recorder.write)
+    player = player_mode.PlayerMode(recorder)
     manager.event_listeners.append(board.on_event)
 
     @contextlib.asynccontextmanager
     async def lifespan(_server):
-        recorder.start_sampler(manager)
+        if not player.enabled:
+            recorder.start_sampler(manager)
+        player.start_monitor(native, manager)
         try:
             yield
         finally:
+            await player.stop_monitor()
             await recorder.stop_sampler()
             # a game left running would hold the single test PC after the client is gone
             with contextlib.suppress(Exception):
                 await manager.stop()
 
-    mcp = SkyrimMCP("skyrim-use", instructions=INSTRUCTIONS, lifespan=lifespan)
+    instructions = ("Play through Skyrim's visible menus, dialogue and controls. Use journal_read and "
+                    "walk_to_quest_marker to follow objectives. Use note to record your reasoning and the "
+                    "documented playtest shortcuts when appropriate.") if player.enabled else INSTRUCTIONS
+    mcp = SkyrimMCP("skyrim-use", instructions=instructions, lifespan=lifespan)
+    mcp.player_mode = player
     recorder.instrument(mcp, board)
     console_lock = asyncio.Lock()
 
@@ -402,6 +413,8 @@ def build_server(manager, recorder=None, board=None):
         return dumps(await wait_clock(hours, until_hour, timescale, timeout_s))
 
     sleep_at_bed = playtest.bed_sleep(native, manager)
+    player_mode.register(mcp, native, manager, player, sleep_at_bed)
+    vanilla.register(mcp, native, manager, player)
 
     @mcp.tool()
     async def sleep_in_bed(hours: int, ref: str | None = None, timeout_s: float = 90, cell: str | None = None) -> str:
@@ -409,7 +422,11 @@ def build_server(manager, recorder=None, board=None):
         Uses the nearest usable bed in the current cell or a placed hex bed ref. Walks through
         available load doors and lists candidates on failure. Supply a cell editor ID when an
         unloaded nonpersistent bed ref needs its cell loaded first. Waits for real sleep and wake."""
-        return dumps(await sleep_at_bed(hours, ref, timeout_s, cell))
+        async with player.action:
+            # Keep the existing sleep tool usable against older plugin builds.
+            if manager.methods and not manager.has_method("UI.hudHistory"):
+                return dumps(await sleep_at_bed(hours, ref, timeout_s, cell))
+            return dumps(await player_mode.rest_evidence(native, lambda: sleep_at_bed(hours, ref, timeout_s, cell)))
 
     @mcp.tool()
     async def quick_state(flags: list[str] | None = None) -> str:
@@ -620,8 +637,9 @@ def build_server(manager, recorder=None, board=None):
 
     @mcp.tool()
     async def travel_to_npc(npc: str, timeout_s: float = 60) -> str:
-        """Find an NPC by name or placed hex reference, then walk within conversation range through
-        available load doors. Returns the chosen NPC and the final navigation state."""
+        """Developer shortcut: resolve an NPC by name or placed hex reference using world data, then walk
+        within conversation range through load doors. In blind play, follow a tracked marker or ask through
+        an offered dialogue topic."""
         if not 1 <= timeout_s <= 180:
             raise GameError("timeout_s must be 1 to 180")
         target, failure = await flows.resolve_actor(native, manager, npc)
@@ -783,21 +801,25 @@ def build_server(manager, recorder=None, board=None):
         return dumps({"ok": True, "waitedMs": round((time.monotonic() - began) * 1000)})
 
     @mcp.tool()
-    async def hud_text(since: dict | None = None, mark: bool = False, limit: int = 50,
+    async def hud_text(since: dict | int | None = None, mark: bool = False, limit: int = 50,
                        timeout_s: float = 0) -> str:
-        """Read buffered HUD subtitles and notifications, including lines spoken after dialogue closes.
+        """Read buffered HUD subtitles, notifications and quest banners after a cursor or sequence number.
         mark=true captures a cursor. Pass it or talk_to's hudCursor as since. With a cursor, timeout_s
         waits for the first new entry (0 to 30 seconds). Reading does not consume entries."""
         if not 1 <= limit <= 256 or not 0 <= timeout_s <= 30 or (timeout_s and since is None):
             raise GameError("limit is 1 to 256 and timeout_s is 0 to 30 with a since cursor")
-        if since is not None and (mark or since.get("session") != manager.session_id or
-                                  type(since.get("seq")) is not int or since["seq"] < 0 or
-                                  type(since.get("loadEpoch")) is not int):
+        cursor = since if isinstance(since, dict) else None
+        if cursor is not None and (cursor.get("session") != manager.session_id or
+                                   type(cursor.get("seq")) is not int or cursor["seq"] < 0 or
+                                   type(cursor.get("loadEpoch")) is not int):
             raise GameError("since needs a HUD cursor from this game session")
+        seq = cursor["seq"] if cursor is not None else since
+        if type(seq) is int and seq < 0:
+            raise GameError("a HUD sequence number must be nonnegative")
         deadline = time.monotonic() + timeout_s
         while True:
-            state = await native("UI.hudHistory", mark=mark, since=since["seq"] if since else None, limit=limit)
-            if since and (state["loadEpoch"] != since["loadEpoch"] or manager.session_id != since["session"]):
+            state = await native("UI.hudHistory", mark=mark, since=seq, limit=limit)
+            if cursor and (state["loadEpoch"] != cursor["loadEpoch"] or manager.session_id != cursor["session"]):
                 return dumps({"ok": False, "reason": "world-changed"})
             if state["entries"] or time.monotonic() >= deadline:
                 return dumps({**state, "ok": True, "cursor": flows.hud_cursor(manager, state)})
@@ -1167,6 +1189,9 @@ def build_server(manager, recorder=None, board=None):
         cursor = json.loads(await ostim_wait("mark"))["cursor"] if wait_for_story else None
         event_cursor = manager.event_total
         result = await native("Dialogue.select", index=index, text=text, retry_on_disconnect=False)
+        if player.enabled:
+            await player.evidence(native, "dialogue-choice", {key: result.get(key) for key in ("speaker", "text", "index")},
+                                  screenshot=True)
         if not result.get("called"):
             return dumps(result)
         speaker = (result.get("speaker") or {}).get("refId")
@@ -1534,6 +1559,10 @@ def build_server(manager, recorder=None, board=None):
         re-entering the same door, and then fails with `stuck` (nav_wait shows it under "stuck"). `stuck`
         tunes it: {"distance": 40, "windowS": 3, "maxFailures": 3, "totalS": 20, "progressWindowS": 15,
         "progressGain": 100, "doorRepeat": 2, "doorWindowS": 60}, or false to turn it off."""
+        if player.enabled:
+            on_dialogue = on_dialogue or "stop"
+            on_message_box = on_message_box or "stop"
+            on_menu = on_menu or "stop"
         return dumps(await native("Nav.goto", goal=goal, mode=mode, timeoutS=timeout_s, run=run, sprint=sprint,
                                   onCombat=on_combat, onDialogue=on_dialogue, onMessageBox=on_message_box,
                                   onMenu=on_menu, invulnerable=invulnerable, via=via, route=route,

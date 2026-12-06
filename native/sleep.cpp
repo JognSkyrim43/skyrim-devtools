@@ -163,12 +163,13 @@ DEVTOOLS_MODULE(Sleep)
     }, { .thread = Thread::UI });
 
     Register("Sleep.confirm", [](const Json& params) {
-        AllowOnly(params, { "hours", "loadEpoch" });
+        AllowOnly(params, { "hours", "loadEpoch", "sleeping" });
         RequirePlayable(params);
         auto& ui = RequireUI();
         const auto menu = OpenSleepMenu(ui);
-        if (!menu || !menu->GetRuntimeData().isSleeping || ui.IsMenuOpen(RE::MessageBoxMenu::MENU_NAME)) {
-            throw RpcError(code::notReady, "The bed sleep menu is not open for input");
+        const auto sleeping = Optional(params, "sleeping", true);
+        if (!menu || menu->GetRuntimeData().isSleeping != sleeping || ui.IsMenuOpen(RE::MessageBoxMenu::MENU_NAME)) {
+            throw RpcError(code::notReady, "The requested Sleep/Wait menu is not open for input");
         }
         const auto hours = Require<int>(params, "hours");
         auto& root = menu->GetRuntimeData().root;
@@ -177,7 +178,7 @@ DEVTOOLS_MODULE(Sleep)
         if (hours < 1 || hours > 24 || !slider.IsObject() ||
             !slider.SetMember("value", RE::GFxValue(static_cast<double>(hours))) ||
             !root.Invoke("getSliderValue", &selected) || !selected.IsNumber() || selected.GetNumber() != hours) {
-            throw RpcError(code::invalidParams, "The bed sleep slider did not select the requested hours");
+            throw RpcError(code::invalidParams, "The Sleep/Wait slider did not select the requested hours");
         }
         std::lock_guard lock(wakeLock);
         if (!TapControl("Accept")) {
