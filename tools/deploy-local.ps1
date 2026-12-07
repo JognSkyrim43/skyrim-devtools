@@ -3,7 +3,8 @@
 # replaced DLL as a backup. For a game that runs on the same PC as the agent (no SSH test PC). Close Skyrim first:
 # a running game holds the DLL. The MCP server reports "plugin DLL is stale" until this has run.
 param(
-    [string]$ModDir = 'C:\Modlists\NSP\mods\SkyrimDevTools (devtools)',
+    # The mod folder that holds SKSE\Plugins\SkyrimDevTools.dll, e.g. <MO2>\mods\SkyrimDevTools
+    [Parameter(Mandatory)][string]$ModDir,
     [string]$Name = 'local',
     [string]$BackupDir = '',
     [string]$Python = ''

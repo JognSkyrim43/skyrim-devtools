@@ -231,7 +231,13 @@ DEVTOOLS_MODULE(StateWorld)
         }
         std::vector<Json> matches;
         for (const auto& actor : actors) {
-            if (!actor || actor->IsDeleted() || actor->IsDisabled() || actor->IsDead() || !actor->GetParentCell()) {
+            if (!actor || actor->IsDeleted() || actor->IsDisabled() || actor->IsDead()) {
+                continue;
+            }
+            // A persistent actor in a cell that is not loaded has no parent cell, only the cell it is saved in
+            // (Faralda on the College bridge seen from Riverwood); without this, talk_to could not find them.
+            const auto cell = actor->GetParentCell() ? actor->GetParentCell() : actor->GetSaveParentCell();
+            if (!cell) {
                 continue;
             }
             const auto label = RefName(actor.get());
@@ -239,11 +245,11 @@ DEVTOOLS_MODULE(StateWorld)
             if (!folded.contains(query)) {
                 continue;
             }
-            const auto world = actor->GetWorldspace();
-            const bool sameSpace = actor->GetParentCell() == player.GetParentCell() ||
-                                   (world && world == player.GetWorldspace());
+            const auto world = cell->IsExteriorCell() ? cell->GetRuntimeData().worldSpace : nullptr;
+            const bool sameSpace = actor->GetParentCell() && (cell == player.GetParentCell() ||
+                                   (world && world == player.GetWorldspace()));
             auto info = DescribeRef(actor.get(), sameSpace ? &player : nullptr);
-            info["cell"] = DescribeCell(actor->GetParentCell());
+            info["cell"] = DescribeCell(cell);
             info["sameSpace"] = sameSpace;
             info["loaded"] = actor->Is3DLoaded();
             info["exact"] = folded == query;
@@ -294,7 +300,7 @@ DEVTOOLS_MODULE(StateWorld)
         const auto ref = RequireRef(params, "refID");
         const auto player = RE::PlayerCharacter::GetSingleton();
         auto out = DescribeRef(ref, player);
-        out["cell"] = DescribeCell(ref->GetParentCell());
+        out["cell"] = DescribeCell(ref->GetParentCell() ? ref->GetParentCell() : ref->GetSaveParentCell());
         const auto world = ref->GetWorldspace();
         out["sameSpace"] = player && (ref->GetParentCell() == player->GetParentCell() ||
             (world && world == player->GetWorldspace()));

@@ -61,7 +61,8 @@ def curated_methods():
 # that curated tools now send, so the server says "redeploy" up front instead of failing one tool at a time.
 REQUIRED_API_LEVEL = 3
 DEFAULT_REDEPLOY = ("stop the game (game_stop), rebuild and deploy the plugin (tools/pc-build --deploy, or on a local "
-                    "MO2 host: powershell -ExecutionPolicy Bypass -File tools\deploy-local.ps1), then game_start")
+                    "MO2 host: powershell -ExecutionPolicy Bypass -File tools/deploy-local.ps1 -ModDir <mod folder>), "
+                    "then game_start")
 
 
 def redeploy_hint(config=None):

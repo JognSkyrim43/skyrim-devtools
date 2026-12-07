@@ -228,12 +228,27 @@ namespace
         return controls ? &controls->data.running : nullptr;
     }
 
+    // The cell a reference is in, or for a persistent one whose cell is not loaded, the cell it is saved in.
+    RE::TESObjectCELL* RefCell(RE::TESObjectREFR* ref)
+    {
+        return ref->GetParentCell() ? ref->GetParentCell() : ref->GetSaveParentCell();
+    }
+
+    RE::TESWorldSpace* RefWorld(RE::TESObjectREFR* ref)
+    {
+        if (const auto world = ref->GetWorldspace()) {
+            return world;
+        }
+        const auto cell = RefCell(ref);
+        return cell && cell->IsExteriorCell() ? cell->GetRuntimeData().worldSpace : nullptr;
+    }
+
     RE::NiPoint3 GoalPosition(Process& p)
     {
         if (const auto ref = LookupRef(p.goal.ref)) {
             p.goal.point = ref->GetPosition();
-            p.goal.cell = ref->GetParentCell();
-            p.goal.world = ref->GetWorldspace();
+            p.goal.cell = RefCell(ref);
+            p.goal.world = RefWorld(ref);
         }
         return p.goal.point;
     }
@@ -2046,8 +2061,8 @@ namespace
     {
         goal.ref = ref->GetFormID();
         goal.point = ref->GetPosition();
-        goal.cell = ref->GetParentCell();
-        goal.world = ref->GetWorldspace();
+        goal.cell = RefCell(ref);
+        goal.world = RefWorld(ref);
     }
 
     Goal ResolveGoal(const Json& spec, RE::PlayerCharacter& player)
