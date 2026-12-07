@@ -57,18 +57,38 @@ def curated_methods():
     return sorted(names)
 
 
-def plugin_report(info, methods):
+# The plugin API level this client needs (native/build_info.h kApiLevel). Older DLLs lack methods or parameters
+# that curated tools now send, so the server says "redeploy" up front instead of failing one tool at a time.
+REQUIRED_API_LEVEL = 3
+DEFAULT_REDEPLOY = ("stop the game (game_stop), rebuild and deploy the plugin (tools/pc-build --deploy, or on a local "
+                    "MO2 host: powershell -ExecutionPolicy Bypass -File tools\deploy-local.ps1), then game_start")
+
+
+def redeploy_hint(config=None):
+    return (config or {}).get("pluginRedeploy") or DEFAULT_REDEPLOY
+
+
+def plugin_report(info, methods, config=None):
     """Identify the plugin build and say plainly when it cannot serve the tools of this client."""
     build = info.get("pluginBuild")
+    level = info.get("apiLevel")
     missing = [name for name in curated_methods() if name not in methods]
-    report = {"buildId": build, "missingMethods": missing, "stale": bool(missing) or build is None}
+    old_level = (level or 0) < REQUIRED_API_LEVEL
+    report = {"buildId": build, "apiLevel": level, "requiredApiLevel": REQUIRED_API_LEVEL, "missingMethods": missing,
+              "stale": bool(missing) or build is None or old_level}
+    hint = redeploy_hint(config)
     if build is None:
         report["warning"] = ("the plugin DLL on the host predates build identification: it is older than this client. "
-                             "Redeploy it with tools/pc-build --deploy")
-    if missing:
+                             f"To fix: {hint}")
+    elif missing:
         report["warning"] = (f"the plugin DLL is older than this client: {len(missing)} curated method(s) are missing "
                              f"({', '.join(missing[:8])}{', ...' if len(missing) > 8 else ''}); tools that wrap them fail "
-                             "and tools that exist in both builds may behave differently. Redeploy the plugin")
+                             f"and tools that exist in both builds may behave differently. To fix: {hint}")
+    elif old_level:
+        report["warning"] = (f"the plugin DLL is older than this client (API level {level or 'none'} < "
+                             f"{REQUIRED_API_LEVEL}): some tools send parameters it rejects. To fix: {hint}")
+    if report["stale"]:
+        report["fix"] = hint
     return report
 
 
@@ -679,7 +699,7 @@ class GameManager:
             result["info"] = {key: self.info.get(key) for key in
                               ("protocol", "dataLoaded", "loadEpoch", "headless", "capabilities") if key in self.info}
             result["methodCount"] = len(self.methods)
-            result["plugin"] = plugin_report(self.info, self.methods)
+            result["plugin"] = plugin_report(self.info, self.methods, self.config)
             if result["plugin"].get("warning"):
                 result["warning"] = result["plugin"]["warning"]
             result["bufferedEvents"] = self.event_total - self.drain_cursor

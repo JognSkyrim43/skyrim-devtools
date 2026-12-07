@@ -115,6 +115,58 @@ async def walk_to_goal(native, manager, goal, timeout_s, *, load_epoch=None, rou
             "navigation": status}
 
 
+def scene_hint(start, name):
+    """Turn an actor-in-scene refusal into the scene's name and what to do about it."""
+    info = start.get("sceneInfo") or {}
+    scene = info.get("editorID") or info.get("formID") or start.get("scene")
+    quest = info.get("questEditorID") or info.get("quest")
+    where = f"scene {scene}" + (f" of quest {quest} (stage {info.get('questStage')})" if quest else "")
+    return (f"{name or 'the NPC'} is held by {where}. The game often still allows talking: pass in_scene=true to "
+            "activate anyway, or advance that quest/scene first (quest_get, vanilla_advance, wait_hours).")
+
+
+def not_found_hint(npc, failure):
+    reason = failure.get("reason")
+    if reason == "ambiguous-npc":
+        names = [f"{c.get('name')} {c.get('refID')} in {(c.get('cell') or {}).get('editorID')}"
+                 for c in failure.get("candidates", [])[:6]]
+        return f"several unloaded actors match {npc!r}: {'; '.join(names)}. Pass the hex refID of the one you mean."
+    return (f"no living, enabled actor named {npc!r} exists in the game data (spelling? a disabled or dead NPC?). "
+            "Pass a hex refID instead (quest_targets / quest_get show alias refs), or enable the NPC first.")
+
+
+async def teleport_near(native, manager, target, offset, timeout_s, close_greeting=True):
+    """Teleport next to an actor (any cell), then step back `offset` units and face them; close a forced greeting."""
+    result = await native("Player.teleport", refID=target["refID"], retry_on_disconnect=False)
+    cell = target.get("cell") or {}
+    arrival = await wait_for_arrival(manager, cell, cell.get("editorID"), timeout_s)
+    result["arrival"] = arrival
+    if not arrival["ok"]:
+        return {"ok": False, "reason": "destination-not-ready", **result}
+    npc = await native("Ref.get", refID=target["refID"])
+    me = await native("Player.state")
+    npc_pos, my_pos = npc.get("pos"), me.get("pos")
+    if offset and npc_pos and my_pos:
+        dx, dy = my_pos[0] - npc_pos[0], my_pos[1] - npc_pos[1]
+        length = math.hypot(dx, dy)
+        dx, dy = (dx / length, dy / length) if length > 1 else (0.0, -1.0)
+        spot = [npc_pos[0] + dx * offset, npc_pos[1] + dy * offset, max(npc_pos[2], my_pos[2])]
+        yaw = math.degrees(math.atan2(npc_pos[0] - spot[0], npc_pos[1] - spot[1])) % 360
+        await native("Player.teleport", x=spot[0], y=spot[1], z=spot[2], yawDeg=yaw, retry_on_disconnect=False)
+        await asyncio.sleep(0.3)
+        me = await native("Player.state")
+    out = {"ok": True, "mode": "teleport", "player": {k: me.get(k) for k in ("cell", "pos")},
+           "distance": round(math.dist(npc_pos, me["pos"])) if npc_pos and me.get("pos") else None}
+    await asyncio.sleep(0.4)
+    state = await native("Dialogue.state")
+    if state.get("open"):
+        out["greetingOpened"] = True
+        if close_greeting:
+            closed = await native("Dialogue.close")
+            out["greetingClosed"] = not closed.get("open")
+    return out
+
+
 def is_speaker(speaker, ref_id, name):
     """Whether Dialogue.state's speaker ({name, refId}) is this actor: the reference id decides when both have one."""
     if isinstance(speaker, dict):
@@ -189,14 +241,14 @@ async def wait_for_arrival(manager, destination, editor_id, timeout_s, target_po
         await asyncio.sleep(min(0.2, remaining))
 
 
-async def actor_readiness(native, ref_id, timeout_s, max_distance=None):
+async def actor_readiness(native, ref_id, timeout_s, max_distance=None, allow_scene=False):
     """Wait for a ready actor and stable package across multiple UI samples."""
     timeout_s = max(0, min(timeout_s, 30))
     deadline = time.monotonic() + timeout_s
     ready_since = None
     package = None
     while True:
-        state = await native("Dialogue.ready", refID=ref_id, maxDistance=max_distance)
+        state = await native("Dialogue.ready", refID=ref_id, maxDistance=max_distance, allowScene=allow_scene or None)
         ref_id = state.get("refId") or ref_id  # Pin a nearest-actor lookup to its first result.
         now = time.monotonic()
         if state.get("ready"):
@@ -214,7 +266,8 @@ async def actor_readiness(native, ref_id, timeout_s, max_distance=None):
         await asyncio.sleep(min(0.15, deadline - now))
 
 
-async def open_dialogue(manager, native, ref_id, ready_timeout_s=5, max_distance=None, initial_state=None):
+async def open_dialogue(manager, native, ref_id, ready_timeout_s=5, max_distance=None, initial_state=None,
+                        allow_scene=False):
     """Pin the actor, verify actual menu ownership, and retry transient activation failures once."""
     modern = manager.has_method("Dialogue.ready")
     state = initial_state if initial_state is not None else await native("Dialogue.state")
@@ -226,11 +279,11 @@ async def open_dialogue(manager, native, ref_id, ready_timeout_s=5, max_distance
     result = {}
     for attempt in range(2 if modern else 1):
         if modern:
-            ready = await actor_readiness(native, ref_id, ready_timeout_s, max_distance)
+            ready = await actor_readiness(native, ref_id, ready_timeout_s, max_distance, allow_scene)
             ref_id = ready.get("refId") or ref_id
             if not ready.get("ready"):
                 return {**ready, "opened": False, "activated": False, "activationAttempts": attempt}
-            options = {"maxDistance": max_distance}
+            options = {"maxDistance": max_distance, "allowScene": allow_scene or None}
         else:
             options = {}
         result = await native("Dialogue.start", refID=ref_id, retry_on_disconnect=False, **options)
@@ -310,7 +363,7 @@ def register(mcp, native, manager, dismiss_popup_sweep):
     @mcp.tool()
     async def talk_to(npc: str, topics: list[str] | None = None, approach: bool = True, skip: bool = True,
                       close: bool = False, timeout_ms: int | None = None, dismiss_popups: bool = False,
-                      travel_timeout_s: float = 60) -> str:
+                      travel_timeout_s: float = 60, travel: str = "auto", in_scene: bool = False) -> str:
         """Open a conversation by NPC name or placed hex reference and pick topics in one call. Exact
         names win. With approach=true, walks through load doors when the NPC is in a different space
         and approaches NPCs farther than 400 units. `topics` are topic texts to pick in order
@@ -319,9 +372,14 @@ def register(mcp, native, manager, dismiss_popup_sweep):
         topic stops the walk with ok=false and the topics that were offered. A conversation already open with this
         NPC is continued; one with someone else is closed first. close=true leaves the conversation at the end.
         dismiss_popups=true first clears supported tutorials and message boxes that offer a cancel action.
-        Pass the returned hudCursor to hud_text to read subsequent HUD subtitles and notifications."""
+        Pass the returned hudCursor to hud_text to read subsequent HUD subtitles and notifications.
+        travel: auto (walk through doors, teleport next to the NPC when walking fails), walk, or teleport. NPCs in
+        other cells are found by name too. in_scene=true talks to an NPC a vanilla scene holds (the game allows
+        it; the refusal otherwise names the scene and quest)."""
         if not 1 <= travel_timeout_s <= 180:
             raise GameError("travel_timeout_s must be 1 to 180")
+        if travel not in ("auto", "walk", "teleport"):
+            raise GameError("travel is auto, walk or teleport")
         popups = {}
         if dismiss_popups:
             sweep = await dismiss_popup_sweep()
@@ -330,7 +388,8 @@ def register(mcp, native, manager, dismiss_popup_sweep):
                 return dumps({"ok": False, "error": "a popup is blocking dialogue", **popups})
         target, failure = await resolve_actor(native, manager, npc)
         if not target:
-            return dumps({"ok": False, "error": f"could not resolve actor {npc!r}", **failure, **popups})
+            return dumps({"ok": False, "error": f"could not resolve actor {npc!r}", **failure,
+                          "hint": not_found_hint(npc, failure), **popups})
         ref_id, name = target["refID"], target.get("name")
         result = {"ok": True, "npc": {"refID": ref_id, "name": name, "distance": target.get("distance")},
                   "steps": [], **popups}
@@ -347,11 +406,21 @@ def register(mcp, native, manager, dismiss_popup_sweep):
             state = await native("Dialogue.state")
         if not continuing:
             distance = target.get("distance")
-            if approach and target.get("cell") and (target.get("sameSpace") is False or not target.get("loaded")):
+            far = target.get("cell") and (target.get("sameSpace") is False or not target.get("loaded"))
+            if approach and far and travel == "teleport":
+                result["travel"] = await teleport_near(native, manager, target, 150, travel_timeout_s)
+                if not result["travel"]["ok"]:
+                    return dumps({**result, "ok": False, "error": "could not teleport to the NPC"})
+                result["approached"] = True
+            elif approach and far:
                 result["travel"] = await walk_to_goal(native, manager, {"refID": ref_id, "radius": 150},
                                                       travel_timeout_s)
+                if not result["travel"]["ok"] and travel == "auto":
+                    result["walkFailed"] = result["travel"]
+                    result["travel"] = await teleport_near(native, manager, target, 150, travel_timeout_s)
                 if not result["travel"]["ok"]:
-                    return dumps({**result, "ok": False, "error": "could not travel to NPC"})
+                    return dumps({**result, "ok": False, "error": "could not travel to NPC",
+                                  "hint": "try travel=teleport, or travel_to_ref with a door or marker near the NPC"})
                 result["approached"] = True
             elif approach and distance is not None and distance > APPROACH_DISTANCE:
                 await native("Player.teleport", refID=ref_id)
@@ -359,7 +428,7 @@ def register(mcp, native, manager, dismiss_popup_sweep):
                 if not await snapshot_ready(15):
                     return dumps({**result, "ok": False, "error": "the world was not playable after moving to the NPC"})
             if manager.has_method("Dialogue.ready"):
-                started = await open_dialogue(manager, native, ref_id)
+                started = await open_dialogue(manager, native, ref_id, allow_scene=in_scene)
             else:
                 for attempt in range(START_ATTEMPTS):
                     if attempt:
@@ -368,7 +437,14 @@ def register(mcp, native, manager, dismiss_popup_sweep):
                     if started.get("opened"):
                         break
             if not started.get("opened"):
-                return dumps({**result, "ok": False, "error": "the conversation did not open", "start": started})
+                failure = {**result, "ok": False, "error": "the conversation did not open", "start": started}
+                if started.get("reason") == "actor-in-scene":
+                    failure.update(error="the NPC is in a scene", hint=scene_hint(started, name))
+                elif started.get("reason") in ("out-of-reach", "different-cell", "actor-unloaded"):
+                    failure["hint"] = "pass approach=true (default) or travel=teleport, or travel_to_npc first"
+                elif started.get("reason") in ("actor-in-combat",):
+                    failure["hint"] = "end the fight first (safety, console stopcombat on the NPC)"
+                return dumps(failure)
             state = await native("Dialogue.waitIdle", timeoutMs=timeout_ms, skip=skip, since=state.get("cursor"))
             result["steps"].append({"topic": None, "status": state.get("status"), "lines": spoken(state.get("lines"))})
         elif not state.get("selectable"):
@@ -400,6 +476,120 @@ def register(mcp, native, manager, dismiss_popup_sweep):
             if not result["closed"]:
                 result.update(ok=False, error="the conversation did not close")
         return dumps(result)
+
+    @mcp.tool()
+    async def follow_npc(npc: str, distance: float = 250, timeout_s: float = 300, idle_s: float = 6,
+                         stop_on_dialogue: bool = True) -> str:
+        """Follow an NPC who leads (a tour, an escort, Faralda across the bridge) until they stop or something
+        happens. Walks after them through doors, keeping about `distance` units (100-1500) behind, and runs to
+        catch up when far behind. Stops and says why: npc-stopped (they stood still for idle_s seconds with you
+        close), dialogue (a conversation opened, e.g. a forced greeting; speaker named), scene-started (they
+        entered a scene; scene and quest named), combat, menu (a message box or menu opened), lost (they left
+        and no path followed), or timeout. Reports where they stopped, your distance, quest stage changes seen
+        on the way and the time taken."""
+        if not 100 <= distance <= 1500 or not 5 <= timeout_s <= 900 or not 2 <= idle_s <= 60:
+            raise GameError("distance is 100-1500, timeout_s 5-900, idle_s 2-60")
+        target, failure = await resolve_actor(native, manager, npc)
+        if not target:
+            return dumps({"ok": False, "npc": npc, **failure, "hint": not_found_hint(npc, failure)})
+        ref = target["refID"]
+        session = manager.session_id
+        cursor = manager.event_total
+        began = time.monotonic()
+        deadline = began + timeout_s
+        start_scene = (await native("Dialogue.ready", refID=ref)).get("scene") if manager.has_method("Dialogue.ready") else None
+        nav_id = None
+        goal_pos = None
+        still_since = None
+        last_pos = None
+        path = 0.0
+        lost_ticks = 0
+        reason = "timeout"
+        extra = {}
+
+        async def cancel():
+            if nav_id is not None:
+                with suppress(GameError):
+                    await native("Nav.cancel", id=nav_id, retry_on_disconnect=False)
+
+        try:
+            while time.monotonic() < deadline:
+                if manager.session_id != session:
+                    reason = "session-changed"
+                    break
+                snapshot = await manager.call("Events.snapshot")
+                menus = [m["name"] for m in snapshot.get("menus", [])
+                         if m.get("name") not in ("HUD Menu", "Cursor Menu", "CastingBar", "Fader Menu")]
+                if "Dialogue Menu" in menus:
+                    state = await native("Dialogue.state")
+                    reason = "dialogue"
+                    extra["speaker"] = state.get("speaker")
+                    if not stop_on_dialogue:
+                        await native("Dialogue.close")
+                        continue
+                    break
+                if any(name in menus for name in ("MessageBoxMenu", "Tutorial Menu", "Sleep/Wait Menu")):
+                    reason, extra["menus"] = "menu", menus
+                    break
+                npc_state = await native("Ref.get", refID=ref)
+                me = await native("Player.state")
+                if me.get("inCombat"):
+                    reason = "combat"
+                    break
+                if manager.has_method("Dialogue.ready"):
+                    ready = await native("Dialogue.ready", refID=ref)
+                    if ready.get("scene") and ready.get("scene") != start_scene and ready.get("scene") != "00000000":
+                        reason, extra["scene"] = "scene-started", ready.get("sceneInfo") or ready.get("scene")
+                        break
+                pos = npc_state.get("pos")
+                same = npc_state.get("sameSpace")
+                gap = math.dist(pos, me["pos"]) if pos and me.get("pos") and same else None
+                if pos and last_pos:
+                    step = math.dist(pos, last_pos)
+                    path += step if step < 2000 else 0
+                    if step < 30:
+                        still_since = still_since or time.monotonic()
+                    else:
+                        still_since = None
+                last_pos = pos
+                if still_since and gap is not None and gap <= distance + 150 and                         time.monotonic() - still_since >= idle_s:
+                    reason = "npc-stopped"
+                    break
+                need_move = gap is None or gap > distance + 100
+                moved_goal = goal_pos is None or (pos and math.dist(pos, goal_pos) > 200)
+                nav = await native("Nav.status", retry_on_disconnect=False)
+                active = nav.get("active") and (nav.get("nav") or {}).get("id") == nav_id
+                if need_move and (moved_goal or not active):
+                    trip = await native("Nav.goto", goal={"refID": ref, "radius": distance}, route="local",
+                                        run=gap is None or gap > 800, onCombat="stop", onDialogue="stop",
+                                        onMessageBox="stop", onMenu="stop",
+                                        timeoutS=max(5, min(120, deadline - time.monotonic())),
+                                        retry_on_disconnect=False)
+                    nav_id, goal_pos = trip.get("id"), pos
+                elif not need_move and active:
+                    await cancel()
+                    nav_id = None
+                if not active and not need_move:
+                    lost_ticks = 0
+                elif not active and nav.get("last", {}).get("state") == "failed":
+                    lost_ticks += 1
+                    if lost_ticks >= 3:
+                        reason, extra["navigation"] = "lost", nav.get("last")
+                        break
+                await asyncio.sleep(0.6)
+        finally:
+            if manager.session_id == session:
+                await cancel()
+        events, _ = manager.events_since(cursor)
+        stages = [e["data"] for e in events if e.get("type") == "questStage"][:10]
+        final = await native("Ref.get", refID=ref) if manager.session_id == session else {}
+        me = await native("Player.state") if manager.session_id == session else {}
+        gap = (round(math.dist(final["pos"], me["pos"])) if final.get("pos") and me.get("pos")
+               and final.get("sameSpace") else None)
+        return dumps({"ok": reason in ("npc-stopped", "dialogue", "scene-started"), "reason": reason, **extra,
+                      "npc": {"refID": ref, "name": target.get("name"), "cell": final.get("cell"), "pos": final.get("pos")},
+                      "distance": gap, "npcPathLength": round(path), "questStages": stages,
+                      "seconds": round(time.monotonic() - began, 1)})
 
     @mcp.tool()
     async def quest_check(quest: str, set_stage: int | None = None, stage: int | None = None,

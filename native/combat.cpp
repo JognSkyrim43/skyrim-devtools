@@ -170,6 +170,31 @@ namespace
         return Json{ { "headingDeg", Round(std::fmod(heading + 360.0f, 360.0f)) }, { "pitchDeg", Round(pitch * radiansToDegrees) } };
     }
 
+    // The middle of what is drawn for `ref` (its world bound), or half its height above its origin without 3D.
+    RE::NiPoint3 AimPoint(RE::TESObjectREFR& ref)
+    {
+        if (const auto node = ref.Get3D(); node && node->worldBound.radius > 0.0f) {
+            return node->worldBound.center;
+        }
+        auto point = ref.GetPosition();
+        point.z += std::max(ref.GetHeight(), 20.0f) * 0.5f;
+        return point;
+    }
+
+    // Turns the player (yaw and pitch) so the crosshair sits on `to`, from about eye height.
+    Json AimAtPoint(RE::PlayerCharacter& player, const RE::NiPoint3& to)
+    {
+        const auto from = player.GetPosition();
+        const auto heading = BearingTo(from, to);
+        const auto flat = std::hypot(to.x - from.x, to.y - from.y);
+        const auto dz = to.z - (from.z + 120.0f);
+        const auto pitch = std::clamp(std::atan2(-dz, std::max(flat, 1.0f)), -1.4f, 1.4f);
+        player.SetHeading(heading / radiansToDegrees);
+        player.SetLooking(pitch);
+        return Json{ { "headingDeg", Round(std::fmod(heading + 360.0f, 360.0f)) }, { "pitchDeg", Round(-pitch * radiansToDegrees) },
+            { "point", Vec3(to) }, { "distance", Round(from.GetDistance(to), 0) } };
+    }
+
     // refID wins; otherwise the remembered target if it is still a living hostile; otherwise the nearest.
     RE::Actor* ResolveTarget(const Json& params, RE::PlayerCharacter& player, float radius)
     {
@@ -565,6 +590,58 @@ DEVTOOLS_MODULE(Combat)
             }
         }));
     }, { .thread = Thread::Main, .timeout = 15s });
+
+    // Aims at any reference, not only actors: an activator, a target dummy, a marker. Used before casting at it.
+    Register("Magic.aimAt", [](const Json& params) {
+        AllowOnly(params, { "refID" });
+        auto& player = RequirePlayer();
+        const auto target = RequireRef(params, "refID");
+        auto out = AimAtPoint(player, AimPoint(*target));
+        out["target"] = Hex(target->GetFormID());
+        out["has3D"] = target->Get3D() != nullptr;
+        return out;
+    }, { .thread = Thread::Main });
+
+    // Casts a spell the way Papyrus Spell.Cast does (MagicCaster::CastSpellImmediate): no button, no magicka,
+    // no animation, but a real projectile or touch effect, so OnHit, OnMagicEffectApply and hit events fire.
+    // The fallback for scripted spell checks when pressing the cast button does not reach the target.
+    Register("Magic.castAt", [](const Json& params) {
+        AllowOnly(params, { "name", "formID", "editorID", "refID", "source", "aim" });
+        auto& player = RequirePlayer();
+        RequireCombatReady(player);
+        RE::SpellItem* spell = nullptr;
+        if (params.contains("name") || params.contains("formID") || params.contains("editorID")) {
+            spell = FindSpell(player, params);
+        } else if (const auto equipped = player.GetEquippedObject(false)) {
+            spell = equipped->As<RE::SpellItem>();
+        }
+        if (!spell) {
+            throw RpcError(code::notFound, "No such spell (pass name, formID or editorID; the right hand holds no spell)");
+        }
+        const auto source = Lower(Optional<std::string>(params, "source", "instant"));
+        using Source = RE::MagicSystem::CastingSource;
+        const auto castingSource = source == "left" ? Source::kLeftHand : source == "right" ? Source::kRightHand :
+                                   source == "instant" ? Source::kInstant : Source::kOther;
+        if (castingSource == Source::kOther) {
+            throw RpcError(code::invalidParams, "source is instant, right or left");
+        }
+        RE::TESObjectREFR* target = nullptr;
+        Json out{ { "spell", Equipped(spell) }, { "source", source } };
+        if (params.contains("refID") && !params["refID"].is_null()) {
+            target = RequireRef(params, "refID");
+            out["target"] = Hex(target->GetFormID());
+            if (Optional(params, "aim", true)) {
+                out["aim"] = AimAtPoint(player, AimPoint(*target));
+            }
+        }
+        const auto caster = player.GetMagicCaster(castingSource);
+        if (!caster) {
+            throw RpcError(code::notReady, "The player has no magic caster for that source yet");
+        }
+        caster->CastSpellImmediate(spell, false, target, 1.0f, false, 0.0f, &player);
+        out["cast"] = true;
+        return out;
+    }, { .thread = Thread::Main });
 
     // Drinks the weakest potion that covers the missing amount of the vital, or the strongest one when none does.
     Register("Combat.drink", [](const Json& params) {

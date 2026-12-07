@@ -143,7 +143,10 @@ manager does this; `host.ps1` does the same for the SSH host (`Send-ThreadDump` 
 `tools/pc_build_remote.ps1 -Action build -Name <dir>` after copying `native/` to
 `%USERPROFILE%\.local\skyrim-devtools\pc-build\<dir>\src` (or `tools/pc-build` from a Mac), then copy
 `pc-build\<dir>\build\SkyrimDevTools.dll` over the installed `SkyrimDevTools.dll`. Restart the MCP server to pick up
-the Python changes.
+the Python changes. On a PC that runs the game under Mod Organizer 2, `tools\deploy-local.ps1 [-ModDir <mod folder>]`
+does all of it (sync, build, back up the old DLL, copy). The server compares the plugin's `apiLevel` with its own
+`REQUIRED_API_LEVEL` and reports a stale DLL in `game_start` / `game_status` and in every missing-method error,
+with the fix (`pluginRedeploy` in the config overrides the suggested command).
 
 ## Run from the Mac
 

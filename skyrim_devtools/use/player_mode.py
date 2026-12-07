@@ -12,6 +12,13 @@ from . import flows
 from .manager import GameError, input_ready
 from .timeline import now_ms
 
+# Session setup and save handling: a blind run still has to pick a profile, load its fixture and keep saves,
+# and none of these reveal anything about the mod under test.
+SETUP_TOOLS = frozenset("""
+    game_profile game_launch_plan game_preflight game_hang_dump list_saves load_save reload game_save
+    agent_alerts events_drain test_language suppress_tutorials
+""".split())
+
 # An explicit list also keeps newly added developer tools out of blind runs by default.
 PLAYER_TOOLS = frozenset("""
     naive_mode game_start game_stop game_status game_focus snapshot list_menus
@@ -21,8 +28,8 @@ PLAYER_TOOLS = frozenset("""
     dialogue_start dialogue_state dialogue_select dialogue_wait dialogue_advance dialogue_close
     walk turn_to jump sneak nav_goto nav_status nav_wait nav_cancel hud_text journal_read
     walk_to_quest_marker wait_hours sleep_in_bed fast_travel pass_days safety starter_kit popup_guard note
-    vanilla_advance vn_read vn_pick vn_forward
-""".split())
+    vanilla_advance vn_read vn_pick vn_forward wait_until_hour follow_npc cast_spell
+""".split()) | SETUP_TOOLS
 
 CONTROL_NAMES = frozenset("""
     activate accept cancel up down left right forward back strafeleft straferight jump sneak sprint
@@ -71,6 +78,7 @@ class PlayerMode:
             or (name == "activate" and (args.get("force") or args.get("max_distance") is not None))
             or (name in {"dialogue_select", "dialogue_wait"} and (args.get("after_quest") or args.get("wait_for_story")))
             or (name == "screenshot" and args.get("include_ui") is False)
+            or (name == "cast_spell" and args.get("mode") != "input")
             or (name == "nav_goto" and (
                 args.get("mode", "input") != "input" or args.get("invulnerable") or args.get("via")
                 or args.get("route") not in (None, "local", "global")
@@ -80,8 +88,9 @@ class PlayerMode:
                 or "questTarget" in (args.get("goal") or {})))
         )
         if blocked:
-            raise GameError(f"{name} is unavailable in naive mode. Use player controls, journal_read, "
-                            "walk_to_quest_marker, or the documented playtest shortcuts.")
+            raise GameError(f"{name} is unavailable in naive mode (a blind-player run). Use player controls, "
+                            "journal_read, walk_to_quest_marker or the documented playtest shortcuts; for developer "
+                            "setup call naive_mode on=false first (and naive_mode on=true after it).")
 
     async def evidence(self, native, kind, data, *, screenshot=False):
         ms = now_ms()
@@ -305,12 +314,16 @@ def register(mcp, native, manager, mode, sleep_at_bed):
 
     @mcp.tool()
     async def naive_mode(on: bool | None = None) -> str:
-        """Read or enable naive mode for this server run. Start with SKYRIM_USE_NAIVE=1 to enforce it from launch."""
-        if on is False and mode.enabled:
-            raise GameError("Naive mode stays on for this server run")
-        if on:
-            mode.enabled = True
-            mode.start_monitor(native, manager)
+        """Read, enable (on=true) or disable (on=false) naive mode, the blind-player guard that hides developer
+        tools. Session setup stays allowed in it: game_profile, load_save, reload, game_save, list_saves. Turning it
+        off is logged in the transcript, so a report can show which steps used developer tools."""
+        if on is not None and on != mode.enabled:
+            mode.enabled = bool(on)
+            await mode.evidence(native, "naive-mode", {"enabled": mode.enabled})
+            if mode.enabled:
+                mode.start_monitor(native, manager)
+            elif not mode.guard:
+                await mode.stop_monitor()
         return output({"enabled": mode.enabled, "transcript": str(mode.transcript)})
 
     @mcp.tool()

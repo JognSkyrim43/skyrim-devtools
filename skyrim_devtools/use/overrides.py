@@ -94,6 +94,14 @@ class PlaytestOverrides:
             with suppress(TimeoutError):
                 await asyncio.wait_for(self.first_attempt.wait(), timeout)
 
+    async def settle(self, timeout=45):
+        """Wait until a running restoration has finished (or needs manual review), not just its first attempt.
+        game_stop calls this after Skyrim and MO2 have exited, so playtest mode is OFF when it returns."""
+        if self.restoration and not self.restoration.done():
+            with suppress(TimeoutError, asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(self.restoration), timeout)
+        return bool(self.restoration is None or self.restoration.done())
+
     async def _restore(self, state, after):
         if after is not None:
             with suppress(Exception):

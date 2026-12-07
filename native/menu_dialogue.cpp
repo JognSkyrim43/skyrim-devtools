@@ -618,12 +618,21 @@ namespace
         else if (target->GetParentCell() != player.GetParentCell() &&
                  (!target->GetWorldspace() || target->GetWorldspace() != player.GetWorldspace())) reason = "different-cell";
         else if (distance > reach) reason = "out-of-reach";
-        else if (scene) reason = "actor-in-scene";
+        else if (scene && !Optional(params, "allowScene", false)) reason = "actor-in-scene";
         else if (actor->IsInCombat()) reason = "actor-in-combat";
         else if (target->IsActivationBlocked()) reason = "activation-blocked";
         auto out = Describe(target);
         out.update(Json{ { "distance", view::Round(distance) }, { "reach", reach }, { "loaded", loaded },
             { "disabled", disabled }, { "package", Hex(package) }, { "scene", Hex(scene) }, { "ready", !reason } });
+        if (scene) {
+            // Name the scene and its quest, so a refusal says which vanilla step holds the actor.
+            const auto quest = scene->parentQuest;
+            const char* sceneId = scene->GetFormEditorID();
+            out["sceneInfo"] = Json{ { "formID", Hex(scene) }, { "editorID", sceneId && *sceneId ? Json(sceneId) : Json(nullptr) },
+                { "quest", quest ? Json(Hex(quest)) : Json(nullptr) },
+                { "questEditorID", quest && quest->GetFormEditorID() && *quest->GetFormEditorID() ? Json(quest->GetFormEditorID()) : Json(nullptr) },
+                { "questStage", quest ? Json(quest->GetCurrentStageID()) : Json(nullptr) }, { "playing", scene->isPlaying } };
+        }
         if (reason) out["reason"] = reason;
         return out;
     }
@@ -772,13 +781,13 @@ DEVTOOLS_MODULE(MenuDialogue)
     }, { .thread = Thread::Any, .timeout = 125s });
 
     Register("Dialogue.ready", [](const Json& params) {
-        AllowOnly(params, { "refID", "loadEpoch", "maxDistance" });
+        AllowOnly(params, { "refID", "loadEpoch", "maxDistance", "allowScene" });
         RequirePlayable(params);
         return Readiness(DialogueTarget(params), view::RequirePlayer(), params);
     }, { .thread = Thread::Main });
 
     RegisterDeferred("Dialogue.start", [](const Json& params, ReplyPtr reply) {
-        AllowOnly(params, { "refID", "loadEpoch", "wait", "maxDistance", "timeoutMs" });
+        AllowOnly(params, { "refID", "loadEpoch", "wait", "maxDistance", "timeoutMs", "allowScene" });
         const auto timeout = std::min(Timeout(params, 3000ms), 5000ms);
         RequirePlayable(params);
         auto& player = view::RequirePlayer();

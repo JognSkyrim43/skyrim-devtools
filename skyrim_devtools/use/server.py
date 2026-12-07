@@ -16,10 +16,10 @@ import time
 
 from mcp.server.fastmcp import FastMCP, Image
 
-from . import capture, combat, flows, modtest, ostim, perception, player_mode, playtest, profile_tools, saves, vanilla
+from . import capture, combat, flows, modtest, ostim, perception, player_mode, playtest, profile_tools, saves, spellcast, vanilla
 from .alerts import AlertBoard
 from .focus import focus_game
-from .manager import STUCK_CODE, GameError, GameManager, input_ready
+from .manager import STUCK_CODE, GameError, GameManager, input_ready, plugin_report
 from .timeline import Recorder
 
 INSTRUCTIONS = """\
@@ -272,11 +272,20 @@ def build_server(manager, recorder=None, board=None):
     recorder.instrument(mcp, board)
     console_lock = asyncio.Lock()
 
+    def unavailable(method):
+        """A missing method almost always means a stale DLL: say so and name the fix, not just the symptom."""
+        report = plugin_report(manager.info, manager.methods, manager.config)
+        if report["stale"]:
+            return (f"method {method} is missing: the plugin DLL is stale (build {report['buildId']}, API level "
+                    f"{report['apiLevel']} < {report['requiredApiLevel']}, {len(report['missingMethods'])} curated "
+                    f"method(s) missing). To fix: {report['fix']}. game_status shows the plugin report.")
+        return UNAVAILABLE.format(method)
+
     async def native(method, **params):
         """Call a method that may be missing from the running plugin build."""
         params = {key: value for key, value in params.items() if value is not None}
         if manager.alive and manager.methods and not manager.has_method(method):
-            raise GameError(UNAVAILABLE.format(method))
+            raise GameError(unavailable(method))
         return await manager.call(method, **params)
 
     async def sync_alerts(history=False, limit=50):
@@ -300,6 +309,35 @@ def build_server(manager, recorder=None, board=None):
             pass
 
     manager.event_listeners.append(resync_after_load)
+
+    # Vanilla tutorials ("Stamina Low", "Magicka Low") pause the game and cover the screen mid-scene. They teach a
+    # playtester nothing, so they are closed as soon as they open unless SKYRIM_USE_TUTORIALS=keep.
+    tutorials = {"suppress": os.environ.get("SKYRIM_USE_TUTORIALS", "").strip().casefold() != "keep",
+                 "closed": 0, "last": None}
+
+    async def close_tutorial():
+        await asyncio.sleep(0.35)  # a menu ignores input right after it opens
+        with contextlib.suppress(Exception):
+            await manager.call("UI.closeMenu", name=TUTORIAL_MENU, retry_on_disconnect=False)
+            tutorials["closed"] += 1
+            tutorials["last"] = time.time()
+
+    def suppress_tutorial(event):
+        data = event.get("data") or {}
+        if (tutorials["suppress"] and event.get("type") == "menuOpenClose" and data.get("opening")
+                and data.get("menu") == TUTORIAL_MENU and manager.alive):
+            with contextlib.suppress(RuntimeError):
+                asyncio.get_running_loop().create_task(close_tutorial())
+
+    manager.event_listeners.append(suppress_tutorial)
+
+    @mcp.tool()
+    async def suppress_tutorials(on: bool | None = None) -> str:
+        """Read or set automatic closing of vanilla tutorial popups (Tutorial Menu: "Stamina Low", "Magicka Low",
+        ...). On by default for playtests; on=false keeps them (to test a tutorial itself)."""
+        if on is not None:
+            tutorials["suppress"] = bool(on)
+        return dumps({"suppress": tutorials["suppress"], "closed": tutorials["closed"]})
 
     # ---- lifecycle ----------------------------------------------------------------------------
 
@@ -389,6 +427,11 @@ def build_server(manager, recorder=None, board=None):
         ended (graceful, killed-after-Ns, closing-crashed) and `crash` carries the crash log's top frames."""
         result = await manager.stop(grace=max(1, min(120, grace_seconds)))
         board.forget_native()
+        mode_text = str(result.get("playtestMode") or "")
+        if "pending" in mode_text or "manual" in mode_text:
+            result["warning"] = ("playtest mode is still ON (" + mode_text[:200] + "). Wait for MO2 to close and "
+                                 "call game_stop again, or run playtest-mode.ps1 off; never start another session "
+                                 "until it reports OFF")
         return dumps(result)
 
     @mcp.tool()
@@ -405,12 +448,77 @@ def build_server(manager, recorder=None, board=None):
 
     wait_clock = playtest.game_clock(native, manager)
 
+    async def forward_wait(hours=None, until_hour=None, method="auto", timeout_s=120, timescale=1000):
+        """Forward-only wait: whole hours through Skyrim's own Wait menu (NPC schedules move like in play), the
+        remaining minutes by a short timescale burst. Refuses with the open menus named; never rewinds."""
+        if (hours is None) == (until_hour is None):
+            raise GameError("supply exactly one of hours or until_hour")
+        if hours is not None and not 0 < hours <= 168:
+            raise GameError("hours must be greater than 0 and at most 168")
+        if until_hour is not None and not 0 <= until_hour < 24:
+            raise GameError("until_hour must be at least 0 and less than 24")
+        if method not in ("auto", "menu", "accelerate"):
+            raise GameError("method is auto, menu or accelerate")
+        snapshot = await manager.call("Events.snapshot")
+        if not input_ready(snapshot) or playtest.blocking_menus(snapshot):
+            raise GameError("waiting needs a playable world with no menu open; time does not pass in menus (open: "
+                            f"{', '.join(playtest.blocking_menus(snapshot)) or 'loading'}). Close them "
+                            "(dialogue_close, close_menu, popup_dismiss) and retry.")
+        before = await native("Game.time")
+        duration = hours if hours is not None else (until_hour - before["hour"]) % 24
+        target = before["daysPassed"] + duration / 24
+        steps = []
+        deadline = time.monotonic() + timeout_s
+        if method != "accelerate" and duration >= 1 and manager.has_method("Sleep.confirm"):
+            left = int(duration + 1e-6)
+            while left > 0 and time.monotonic() < deadline:
+                chunk = min(24, left)
+                step = await player_mode.use_wait_menu(native, manager, chunk,
+                                                       max(5, min(300, deadline - time.monotonic())))
+                steps.append({"via": "wait-menu", **{k: step.get(k) for k in ("ok", "reason", "hours", "advancedHours")}})
+                if not step.get("ok"):
+                    if method == "menu":
+                        return {"ok": False, "reason": step.get("reason"), "steps": steps, "time": await native("Game.time"),
+                                "hint": "the Wait menu refused (enemies near, falling, a menu?); method=accelerate "
+                                        "runs the clock instead"}
+                    break
+                left -= chunk
+        current = await native("Game.time")
+        remaining = (target - current["daysPassed"]) * 24
+        if remaining > 0.02:
+            if method == "menu":
+                remaining = 0  # whole hours only
+            else:
+                step = await wait_clock(hours=remaining, timescale=timescale,
+                                        timeout_s=max(5, min(300, deadline - time.monotonic())))
+                steps.append({"via": "timescale", **{k: step.get(k) for k in ("ok", "reason", "advancedHours")}})
+                current = step.get("time") or await native("Game.time")
+        advanced = round((current["daysPassed"] - before["daysPassed"]) * 24, 3)
+        result = {"ok": True, "requestedHours": round(duration, 3), "advancedHours": advanced,
+                  "from": before, "time": current, "steps": steps}
+        if advanced < duration - 0.1 and method != "menu":
+            result.update(ok=False, reason="short", hint="time stopped early: a menu opened or the game lost focus "
+                                                         "(windowed games pause in the background: game_focus)")
+        elif advanced > duration + 0.5:
+            result.update(ok=False, reason="overshoot", hint="the clock ran past the target; check the time and "
+                                                             "load a save if the case needs the exact hour")
+        return result
+
     @mcp.tool()
     async def wait_game_time(hours: float | None = None, until_hour: float | None = None,
-                             timescale: float = 1000, timeout_s: float = 120) -> str:
-        """Run the engine clock forward by hours or to the next occurrence of until_hour (0?24).
-        Temporarily raises the timescale, verifies GameDaysPassed, and returns the reached day and hour."""
-        return dumps(await wait_clock(hours, until_hour, timescale, timeout_s))
+                             timescale: float = 1000, timeout_s: float = 120, method: str = "auto") -> str:
+        """Move game time forward by `hours` (up to 168) or to the next `until_hour` (0-24), never backwards.
+        method auto: whole hours through Skyrim's own Wait menu (NPCs move to their schedules as in play), the
+        rest by a short timescale burst; menu: whole hours only; accelerate: only the timescale burst.
+        Refuses while a menu is open (time does not pass in menus). Returns ok, requestedHours, advancedHours,
+        from / time (day, hour), the steps taken, and reason short / overshoot with a hint when it missed."""
+        return dumps(await forward_wait(hours, until_hour, method, timeout_s, timescale))
+
+    @mcp.tool()
+    async def wait_until_hour(hour: float, timeout_s: float = 120) -> str:
+        """Wait forward to the next `hour` (0-24, e.g. 21.5 = 21:30) the way a player would: the Wait menu for
+        whole hours, then a short clock burst for the minutes. Same reply as wait_game_time."""
+        return dumps(await forward_wait(until_hour=hour, timeout_s=timeout_s))
 
     sleep_at_bed = playtest.bed_sleep(native, manager)
     player_mode.register(mcp, native, manager, player, sleep_at_bed)
@@ -636,16 +744,30 @@ def build_server(manager, recorder=None, board=None):
         return dumps(await travel_to_target({**target, "refID": ref_id}, tolerance, timeout_s))
 
     @mcp.tool()
-    async def travel_to_npc(npc: str, timeout_s: float = 60) -> str:
-        """Developer shortcut: resolve an NPC by name or placed hex reference using world data, then walk
-        within conversation range through load doors. In blind play, follow a tracked marker or ask through
-        an offered dialogue topic."""
+    async def travel_to_npc(npc: str, timeout_s: float = 60, mode: str = "walk", offset: float = 200,
+                            close_greeting: bool = True) -> str:
+        """Developer shortcut: resolve an NPC by name or placed hex reference (any cell, loaded or not) and go to
+        them. mode walk walks within conversation range through load doors; mode teleport jumps next to them,
+        then steps back `offset` units (0-1000) and faces them, so you do not land inside the NPC. A greeting the
+        NPC forces on arrival is closed (close_greeting=false keeps it open). Never starts a conversation itself:
+        use talk_to for that. In blind play, follow a tracked marker or ask through an offered dialogue topic."""
         if not 1 <= timeout_s <= 180:
             raise GameError("timeout_s must be 1 to 180")
+        if mode not in ("walk", "teleport") or not 0 <= offset <= 1000:
+            raise GameError("mode is walk or teleport; offset is 0 to 1000 units")
         target, failure = await flows.resolve_actor(native, manager, npc)
         if target is None:
-            return dumps({"ok": False, "npc": npc, **failure})
-        trip = await flows.walk_to_goal(native, manager, {"refID": target["refID"], "radius": 150}, timeout_s)
+            return dumps({"ok": False, "npc": npc, **failure, "hint": flows.not_found_hint(npc, failure)})
+        if mode == "teleport":
+            trip = await flows.teleport_near(native, manager, target, offset, timeout_s, close_greeting)
+        else:
+            trip = await flows.walk_to_goal(native, manager, {"refID": target["refID"], "radius": max(150, offset)},
+                                            timeout_s)
+            if not trip.get("ok"):
+                trip["hint"] = "the walk failed; mode=teleport goes there directly"
+            elif close_greeting and (await native("Dialogue.state")).get("open"):
+                closed = await native("Dialogue.close")
+                trip.update(greetingOpened=True, greetingClosed=not closed.get("open"))
         return dumps({**trip, "npc": target})
 
     @mcp.tool()
@@ -1345,15 +1467,22 @@ def build_server(manager, recorder=None, board=None):
 
     @mcp.tool()
     async def screenshot(max_width: int | None = None, format: str | None = None, quality: int | None = None,
-                         include_ui: bool | None = None) -> list:
+                         include_ui: bool | None = None, overlay_text: bool = True) -> list:
         """Capture the game's own rendered frame as an image (Screen.capture); works headless. max_width
         (default 1024, never upscales), format png or jpeg, quality 1-100 for jpeg, include_ui false hides
-        menus and the HUD for the shot."""
+        menus and the HUD for the shot. The frame does not show web overlays (OStim VN's dialogue panel), so
+        with overlay_text=true the reply also carries `vnOverlay`: the panel's speaker, line and choices as text."""
         result = await native("Screen.capture", maxWidth=max_width, format=format, quality=quality, includeUI=include_ui)
         parts = image_parts(result)
         if parts is None:
             return [dumps(result)]
         meta = {k: v for k, v in result.items() if k not in {"data", "image", "base64", "png", "jpeg"}}
+        if overlay_text and manager.has_method("VN.overlay"):
+            with contextlib.suppress(GameError, TimeoutError):
+                overlay = await manager.call("VN.overlay", action="read", timeout=2.5, retry_on_disconnect=False)
+                if isinstance(overlay, dict) and overlay.get("ok", True) and not overlay.get("reason"):
+                    meta["vnOverlay"] = overlay
+                    meta["note"] = "the image does not show the OStim VN panel; vnOverlay is its text"
         board.observe_screenshot(meta)
         return [Image(data=parts[0], format=parts[1]), dumps(meta)]
 
@@ -1443,6 +1572,7 @@ def build_server(manager, recorder=None, board=None):
 
     capture.register(mcp, manager, recorder)
     combat.register(mcp, native, manager)
+    spellcast.register(mcp, native, manager)
     perception.register(mcp, native, manager)
     saves.register(mcp, manager, native)
     profile_tools.register(mcp, native, manager)

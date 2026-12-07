@@ -227,7 +227,7 @@ class ToolTests(unittest.TestCase):
             await h.text("game_start")
             with self.assertRaises(Exception) as caught:
                 await h.text("combat_state")
-            self.assertIn("not available in this plugin build", str(caught.exception))
+            self.assertIn("the plugin DLL is stale", str(caught.exception))
             await h.text("game_stop")
         run(scenario())
 

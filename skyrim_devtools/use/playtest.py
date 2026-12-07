@@ -69,6 +69,22 @@ async def sweep_message_boxes(native, limit):
             **({"reason": "limit", "blocked": box} if box.get("open") else {})}
 
 
+def hour_reached(before, current, duration):
+    """A second stop test from the hour itself, for waits under 20 h: GameDaysPassed can lag the hour, and a
+    loop that trusts it alone ran 16 h past a 3 h target."""
+    if duration >= 20:
+        return False
+    progress = (current["hour"] - before["hour"]) % 24
+    return duration - 0.01 <= progress <= duration + 2
+
+
+def blocking_menus(snapshot):
+    """Open menus that stop game time (vanilla menus that pause or take input); other mods' HUD menus do not."""
+    from .saves import CLOSABLE_MENUS
+    return [m["name"] for m in snapshot.get("menus", [])
+            if m.get("name") in CLOSABLE_MENUS or m.get("name") == "MessageBoxMenu"]
+
+
 def game_clock(native, manager):
     lock = asyncio.Lock()
 
@@ -85,8 +101,10 @@ def game_clock(native, manager):
         async with lock:
             session = manager.session_id
             snapshot = await native("Events.snapshot")
-            if not input_ready(snapshot):
-                raise GameError("wait_game_time needs a playable world")
+            if not input_ready(snapshot) or blocking_menus(snapshot):
+                raise GameError("wait_game_time needs a playable world with no menu open; time does not pass in "
+                                f"menus (open: {', '.join(blocking_menus(snapshot)) or 'loading'}). Close them "
+                                "(dialogue_close, close_menu, popup_dismiss) and retry.")
             epoch = snapshot.get("loadEpoch")
             before = await native("Game.time")
             duration = hours if hours is not None else (until_hour - before["hour"]) % 24
@@ -114,7 +132,7 @@ def game_clock(native, manager):
                         reason = "clock-moved-backwards"
                         break
                     current = sample
-                    if current["daysPassed"] >= target:
+                    if current["daysPassed"] >= target or hour_reached(before, current, duration):
                         reason = None
                         break
                     remaining = deadline - time.monotonic()

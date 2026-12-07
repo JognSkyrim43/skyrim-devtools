@@ -75,7 +75,10 @@ So: one process for the whole batch, one call per step, structured state over sc
   `sex`, `hour` and `flags`, then brings the cast to the player and measures the final distance.
   With `hold=true` (the default), it holds the cast in place until story end, a new setup or
   a save load. Use `actor_release_holds` for a manual release.
-- `wait_game_time` takes either `hours` or `until_hour`. Earlier target hours wrap through midnight.
+- `wait_game_time` takes either `hours` or `until_hour`. Earlier target hours wrap through midnight. It only moves time forward:
+  whole hours go through the vanilla Wait menu (`method=menu`), the minutes through a short timescale burst
+  (`method=accelerate`); `auto` does both. It refuses while a menu is open and reports `short` / `overshoot`.
+  `wait_until_hour {hour}` is the same with only a target hour.
   It advances the engine clock, checks `GameDaysPassed`, and restores the original timescale after the
   wait or cancellation. `osv_setup(hour=...)` uses the same clock. Use `quick_state(flags=[...])`
   to see the reached day, hour, sex, cell, location ancestry, menu state and requested flags.
@@ -149,7 +152,7 @@ powershell -ExecutionPolicy Bypass -File tools/deploy-head.ps1 -Repo <guild-chec
 | State (newer plugin builds) | `player_state`, `player_inventory`, `world_nearby`, `world_crosshair`, `quest_get`, `quest_find`, `quest_active`, `quest_targets {quest}`, `activate`, `message_box`, `message_box_select`, `dialogue_state`, `dialogue_select`, `dialogue_wait`, `dialogue_advance`, `dialogue_close`, `ui_list_items`, `ui_select_item`, `ui_dump`, `ui_get`, `ui_set`, `ui_invoke`, `ui_list`, `dialogue_start`, `screenshot` (image), `perf_frame_stats`, `perf_hitches`, `perf_check`, `profile_start`, `profile_stop`, `profile_status`, `profile_watch`, `profile_hitches`, `papyrus_log` |
 | Perceive | `world_inspect {ref_id, nodes, graph, scripts}`, `world_models {contains, radius, limit}`, `screen_capture {ref_id or x,y,z or region, zoom, pad, include_ui}` (image), `game_setting {name, value?}` |
 | Move and camera | `walk {direction, duration_ms or distance, run?, sprint?}`, `turn_to {heading_deg or x,y or ref_id}`, `jump`, `sneak {on}`, `camera_state`, `camera_set {mode, yaw_deg, pitch_deg, zoom, fov}`, `camera_look_at {ref_id or x,y,z}` |
-| Combat | `combat_state {radius}`, `combat_target`, `combat_face`, `combat_draw`, `combat_equip {name, hand}`, `combat_unequip`, `combat_attack {kind=light\|power, hand}`, `combat_block`, `combat_cast`, `combat_drink {kind}`, `combat_shoot {target, shots, draw_s, part, reposition, weapon}`, `combat_fight {style, rounds, drink_below}` (a bounded loop over the primitives), `player_equipped`, `player_spells` |
+| Combat | `combat_state {radius}`, `combat_target`, `combat_face`, `combat_draw`, `combat_equip {name, hand}`, `combat_unequip`, `combat_attack {kind=light\|power, hand}`, `combat_block`, `combat_cast` (refuses when the window is not in the foreground; reports `castObserved`), `cast_spell {spell, target, mode=auto\|input\|papyrus}` (aims at any reference and verifies the hit; papyrus casts like `Spell.Cast`), `combat_drink {kind}`, `combat_shoot {target, shots, draw_s, part, reposition, weapon}`, `combat_fight {style, rounds, drink_below}` (a bounded loop over the primitives), `player_equipped`, `player_spells` |
 | Navigate | `nav_nearby {radius, kind}`, `nav_places {contains}`, `nav_goto {goal, mode=input\|ai, timeout_s, on_combat, on_dialogue, on_message_box, on_menu, invulnerable, via, route, activate}`, `nav_plan {ref_id \| x, y, z, route}`, `nav_status`, `nav_wait {timeout_s}`, `nav_cancel` |
 | Record | `record_start {hz, fields, name}`, `record_stop`, `record_fetch {name, dest_dir?, plot}`, `trajectory_plot {file, color_by, route}`, `record_replay_camera {name, speed}` |
 | Alerts | `agent_alerts {history, limit, dismiss, dismiss_seconds, configure}` (every other reply also carries the active alerts, see Alerts) |

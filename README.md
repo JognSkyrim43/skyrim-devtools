@@ -91,7 +91,8 @@ Start once with `game_start {save: "Fixture"}`. Use `load_save` between cases th
 5. `hud_text {since: <hudCursor>}` reads captured subtitles and notifications, including post-dialogue
    refusals after the text has faded. Add `timeout_s` when the first line is still pending.
 
-For travel cases, `travel_to_npc {npc}` walks to a named NPC through available load doors, and `talk_to`
+For travel cases, `travel_to_npc {npc}` walks to a named NPC through available load doors (`mode: "teleport", offset`
+jumps next to them without starting a greeting), `follow_npc {npc}` follows a leading NPC until they stop, and `talk_to`
 can do that as part of opening dialogue. `sleep_in_bed {hours}` tries nearby usable beds. Add `ref` for
 a specific bed and `cell` when its unloaded reference needs a destination cell to resolve. Use
 `wait_seconds {seconds}` for a delay and `wait_for` for a condition. In a disposable save,

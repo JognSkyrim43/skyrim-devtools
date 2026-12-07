@@ -209,7 +209,7 @@ DEVTOOLS_MODULE(Session)
     Register("Session.getInfo", [](const Json& params) {
         AllowOnly(params, {});
         const auto& config = GetConfig();
-        return Json{ { "protocol", protocol }, { "build", config.build }, { "pluginBuild", std::string(BuildId()) }, { "imageSha256", config.imageSha256 },
+        return Json{ { "protocol", protocol }, { "build", config.build }, { "pluginBuild", std::string(BuildId()) }, { "apiLevel", kApiLevel }, { "imageSha256", config.imageSha256 },
             { "sessionId", config.sessionId }, { "dataLoaded", state::dataLoaded.load() },
             { "loadEpoch", state::epoch.load() }, { "headless", config.headless },
             { "capabilities", Capabilities() }, { "methods", ListMethods() }, { "bus", bus::Stats() } };
@@ -247,7 +247,10 @@ DEVTOOLS_MODULE(Session)
         auto saves = Json::array();
         for (const auto& entry : std::filesystem::directory_iterator(dir)) {
             if (entry.is_regular_file() && _wcsicmp(entry.path().extension().c_str(), L".ess") == 0) {
-                saves.push_back({ { "name", entry.path().stem().string() }, { "bytes", entry.file_size() } });
+                // mtimeMs lets a client tell a rewritten save from an old file of the same name.
+                const auto written = std::chrono::clock_cast<std::chrono::system_clock>(entry.last_write_time());
+                saves.push_back({ { "name", entry.path().stem().string() }, { "bytes", entry.file_size() },
+                    { "mtimeMs", std::chrono::duration_cast<std::chrono::milliseconds>(written.time_since_epoch()).count() } });
             }
         }
         return saves;

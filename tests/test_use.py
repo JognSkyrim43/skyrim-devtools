@@ -722,7 +722,8 @@ class UseTests(unittest.TestCase):
             await h.text("game_start")
             with self.assertRaises(Exception) as caught:
                 await h.text("quest_get", editor_id="MQ101")
-            self.assertIn("not available in this plugin build", str(caught.exception))
+            self.assertIn("the plugin DLL is stale", str(caught.exception))
+            self.assertIn("deploy", str(caught.exception))
             self.assertEqual(json.loads(await h.text("player_state")), {"location": {"cell": "Fixture"}})
             await h.text("game_stop")
         run(scenario())
@@ -741,13 +742,18 @@ class UseTests(unittest.TestCase):
         run(scenario())
 
     def test_current_plugin_reports_build_id(self):
-        from skyrim_devtools.use.manager import curated_methods, plugin_report
+        from skyrim_devtools.use.manager import REQUIRED_API_LEVEL, curated_methods, plugin_report
 
         names = curated_methods()
         self.assertIn("Ref.activate", names)
         self.assertIn("Dialogue.waitIdle", names)
-        report = plugin_report({"pluginBuild": "abc:123"}, {name: {} for name in names})
-        self.assertEqual(report, {"buildId": "abc:123", "missingMethods": [], "stale": False})
+        report = plugin_report({"pluginBuild": "abc:123", "apiLevel": REQUIRED_API_LEVEL}, {name: {} for name in names})
+        self.assertEqual(report, {"buildId": "abc:123", "apiLevel": REQUIRED_API_LEVEL,
+                                  "requiredApiLevel": REQUIRED_API_LEVEL, "missingMethods": [], "stale": False})
+        old = plugin_report({"pluginBuild": "abc:123", "apiLevel": REQUIRED_API_LEVEL - 1}, {name: {} for name in names})
+        self.assertTrue(old["stale"])
+        self.assertIn("API level", old["warning"])
+        self.assertIn("deploy", old["fix"])
 
     def test_screenshot_returns_image(self):
         async def scenario():

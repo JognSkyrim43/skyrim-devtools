@@ -10,6 +10,7 @@ import json
 import time
 
 from . import ranged
+from .manager import GameError
 
 MELEE_REACH = 170.0
 POWER_STAMINA_PCT = 70
@@ -190,8 +191,31 @@ def register(mcp, native, manager):
     async def combat_cast(hand: str = "right", hold_ms: int | None = None, face: bool = True,
                           ref_id: str | None = None) -> str:
         """Cast the spell equipped in `hand` at the chosen target. Concentration spells (Flames, Sparks) last
-        while the button is held (default 2 s); fire-and-forget spells need a short press (default 0.25 s)."""
-        return dumps(await native("Combat.cast", hand=hand, holdMs=hold_ms, face=face, refID=ref_id))
+        while the button is held (default 2 s); fire-and-forget spells need a short press (default 0.25 s).
+        Refuses when the window is not in the foreground (the press would do nothing) and reports
+        castObserved from the game's spell-cast events; ok=false when no cast happened. To cast at a
+        non-actor reference or prove a scripted hit, use cast_spell."""
+        from .spellcast import ensure_foreground, summarize
+        window = await ensure_foreground(manager, focus=True)
+        if not window["foreground"] and not window["headless"]:
+            raise GameError("Skyrim is not in the foreground, so the cast button would do nothing. Call game_focus "
+                            "(or click the game window) and retry, or use cast_spell mode=papyrus.")
+        cursor = manager.event_total
+        reply = await native("Combat.cast", hand=hand, holdMs=hold_ms, face=face, refID=ref_id)
+        deadline = time.monotonic() + 1.5
+        summary = {}
+        while time.monotonic() < deadline:
+            events, _ = manager.events_since(cursor)
+            summary = summarize(events, None, None)
+            if summary["castObserved"]:
+                break
+            await asyncio.sleep(0.1)
+        reply["castObserved"] = bool(summary.get("castObserved"))
+        reply["ok"] = reply["castObserved"]
+        if not reply["ok"]:
+            reply["hint"] = ("no spell-cast event followed the press: check magicka, that the hand holds the spell "
+                             "and the weapon is drawn (combat_draw), or use cast_spell")
+        return dumps(reply)
 
     @mcp.tool()
     async def combat_drink(kind: str | None = None, name: str | None = None, form_id: str | None = None) -> str:
