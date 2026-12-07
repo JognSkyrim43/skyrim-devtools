@@ -102,7 +102,7 @@ class ToolFlows(unittest.TestCase):
             async def send(text):
                 await real_send(text)
                 request = json.loads(text)
-                if request["method"] == "Magic.castAt" and request["params"].get("offsetZ") == 60:
+                if request["method"] == "Magic.castAt" and request["params"].get("offsetZ") == 40:
                     h.manager._on_event({"type": "hit", "seq": 1, "epoch": 1, "data": {
                         "aggressor": {"id": "00000014"}, "target": {"id": "00051190"}, "source": {"id": "00012FD0"}}})
             socket.send = send
@@ -112,9 +112,9 @@ class ToolFlows(unittest.TestCase):
                 spellcast.asyncio.sleep = original_sleep
             self.assertTrue(result["ok"])
             self.assertEqual(result["via"], "papyrus")
-            # the first engine cast (aimed at the upper half) clips something; the next one, aimed higher, lands
+            # the first engine cast (aimed at the middle) clips something; the next one, aimed higher, lands
             self.assertEqual([a["mode"] for a in result["attempts"]], ["input", "papyrus", "papyrus"])
-            self.assertEqual([a.get("offsetZ") for a in result["attempts"][1:]], [0, 60])
+            self.assertEqual([a.get("offsetZ") for a in result["attempts"][1:]], [0, 40])
             self.assertFalse(result["attempts"][0]["hitTarget"])
             self.assertFalse(result["attempts"][1]["hitTarget"])
             self.assertTrue(result["attempts"][2]["hitTarget"])

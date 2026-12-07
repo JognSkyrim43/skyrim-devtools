@@ -171,17 +171,16 @@ namespace
     }
 
     // The middle of what is drawn for `ref` (its world bound), or half its height above its origin without 3D.
-    // Aims at the upper half of the bound: an object half sunk into a bridge deck (MG01's admission stone)
-    // has its centre below the deck, and a projectile aimed there hits the deck.
+    // The drawn middle of the reference, raised by offsetZ (the caller's retry when something is in between).
     RE::NiPoint3 AimPoint(RE::TESObjectREFR& ref, float offsetZ = 0.0f)
     {
         if (const auto node = ref.Get3D(); node && node->worldBound.radius > 0.0f) {
             auto point = node->worldBound.center;
-            point.z += std::min(node->worldBound.radius * 0.4f, 60.0f) + offsetZ;
+            point.z += offsetZ;
             return point;
         }
         auto point = ref.GetPosition();
-        point.z += std::max(ref.GetHeight(), 20.0f) * 0.6f + offsetZ;
+        point.z += std::max(ref.GetHeight(), 20.0f) * 0.5f + offsetZ;
         return point;
     }
 

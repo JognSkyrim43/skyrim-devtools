@@ -167,6 +167,9 @@ async def wait_near(native, manager, ref_id, timeout_s, radius=1500):
 
 async def teleport_near(native, manager, target, offset, timeout_s, close_greeting=True):
     """Teleport next to an actor (any cell), then step back `offset` units and face them; close a forced greeting."""
+    before = None
+    with suppress(GameError):
+        before = (await native("Player.state")).get("pos")
     result = await native("Player.teleport", refID=target["refID"], retry_on_disconnect=False)
     arrival = await wait_near(native, manager, target["refID"], timeout_s)
     result["arrival"] = arrival
@@ -176,17 +179,36 @@ async def teleport_near(native, manager, target, offset, timeout_s, close_greeti
     npc = await native("Ref.get", refID=target["refID"])
     me = await native("Player.state")
     npc_pos, my_pos = npc.get("pos"), me.get("pos")
+    out = {"ok": True, "mode": "teleport"}
     if offset and npc_pos and my_pos:
-        dx, dy = my_pos[0] - npc_pos[0], my_pos[1] - npc_pos[1]
-        length = math.hypot(dx, dy)
-        dx, dy = (dx / length, dy / length) if length > 1 else (0.0, -1.0)
-        spot = [npc_pos[0] + dx * offset, npc_pos[1] + dy * offset, max(npc_pos[2], my_pos[2])]
-        yaw = math.degrees(math.atan2(npc_pos[0] - spot[0], npc_pos[1] - spot[1])) % 360
-        await native("Player.teleport", x=spot[0], y=spot[1], z=spot[2], yawDeg=yaw, retry_on_disconnect=False)
-        await asyncio.sleep(0.3)
-        me = await native("Player.state")
-    out = {"ok": True, "mode": "teleport", "player": {k: me.get(k) for k in ("cell", "pos")},
-           "distance": round(math.dist(npc_pos, me["pos"])) if npc_pos and me.get("pos") else None}
+        # Try the side the player came from first, then the compass points; a spot off a bridge or a ledge makes
+        # the player fall, so a landing far below the NPC is undone and the next side tried.
+        dirs = []
+        if before and math.hypot(before[0] - npc_pos[0], before[1] - npc_pos[1]) > 1:
+            length = math.hypot(before[0] - npc_pos[0], before[1] - npc_pos[1])
+            dirs.append(((before[0] - npc_pos[0]) / length, (before[1] - npc_pos[1]) / length))
+        dirs += [(math.sin(math.radians(a)), math.cos(math.radians(a))) for a in range(0, 360, 45)]
+        tried = 0
+        for dx, dy in dirs:
+            spot = [npc_pos[0] + dx * offset, npc_pos[1] + dy * offset, npc_pos[2] + 20]
+            yaw = math.degrees(math.atan2(npc_pos[0] - spot[0], npc_pos[1] - spot[1])) % 360
+            await native("Player.teleport", x=spot[0], y=spot[1], z=spot[2], yawDeg=yaw, retry_on_disconnect=False)
+            tried += 1
+            await asyncio.sleep(0.9)
+            me = await native("Player.state")
+            if me.get("pos") and me["pos"][2] > npc_pos[2] - 80:
+                break
+        else:
+            # Nowhere around the NPC was safe at that distance: stand on the NPC's spot (collision pushes apart).
+            yaw = me.get("rotDeg", {}).get("yaw", 0)
+            await native("Player.teleport", x=npc_pos[0], y=npc_pos[1], z=npc_pos[2] + 20, yawDeg=yaw,
+                         retry_on_disconnect=False)
+            await asyncio.sleep(0.6)
+            me = await native("Player.state")
+            out["offsetUnsafe"] = True
+        out["spotsTried"] = tried
+    out.update(player={k: me.get(k) for k in ("cell", "pos")},
+               distance=round(math.dist(npc_pos, me["pos"])) if npc_pos and me.get("pos") else None)
     await asyncio.sleep(0.4)
     state = await native("Dialogue.state")
     if state.get("open"):
@@ -296,14 +318,22 @@ async def actor_readiness(native, ref_id, timeout_s, max_distance=None, allow_sc
         await asyncio.sleep(min(0.15, deadline - now))
 
 
+def menu_speaker_is(state, ref_id, name):
+    """Whether the open dialogue belongs to this actor. A forced greeting can open the menu before it names a
+    speaker; then the speaker of the last subtitle decides."""
+    if state.get("speaker"):
+        return is_speaker(state["speaker"], ref_id, name)
+    line = (state.get("lastLine") or {}).get("speaker")
+    return bool(name) and is_speaker(line, None, name)
+
+
 async def open_dialogue(manager, native, ref_id, ready_timeout_s=5, max_distance=None, initial_state=None,
-                        allow_scene=False):
+                        allow_scene=False, name=None):
     """Pin the actor, verify actual menu ownership, and retry transient activation failures once."""
     modern = manager.has_method("Dialogue.ready")
     state = initial_state if initial_state is not None else await native("Dialogue.state")
     if state.get("open"):
-        speaker = state.get("speaker") or {}
-        opened = ref_id is None or is_speaker(speaker, ref_id, None)
+        opened = ref_id is None or menu_speaker_is(state, ref_id, name)
         return {"opened": opened, "activated": False, "menuState": state, "refId": ref_id,
                 **({} if opened else {"reason": "different-speaker"})}
     result = {}
@@ -323,7 +353,7 @@ async def open_dialogue(manager, native, ref_id, ready_timeout_s=5, max_distance
         state = await native("Dialogue.state")
         expected = ref_id or result.get("refId")
         if state.get("open"):
-            result["opened"] = bool(expected and is_speaker(state.get("speaker"), expected, None))
+            result["opened"] = bool(expected and menu_speaker_is(state, expected, name))
             if result["opened"]:
                 result.pop("reason", None)
             else:
@@ -458,7 +488,7 @@ def register(mcp, native, manager, dismiss_popup_sweep):
                 if not await snapshot_ready(15):
                     return dumps({**result, "ok": False, "error": "the world was not playable after moving to the NPC"})
             if manager.has_method("Dialogue.ready"):
-                started = await open_dialogue(manager, native, ref_id, allow_scene=in_scene)
+                started = await open_dialogue(manager, native, ref_id, allow_scene=in_scene, name=target.get("name"))
             else:
                 for attempt in range(START_ATTEMPTS):
                     if attempt:

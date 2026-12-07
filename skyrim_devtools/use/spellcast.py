@@ -196,9 +196,9 @@ def register(mcp, native, manager):
                                       "; mode=papyrus casts through the engine and fires the same script events")
                     return dumps(result)
 
-        # A projectile aimed at the target's upper half can still clip a deck or a rail in between; aim a little
-        # higher each try until something lands on the target.
-        for offset in ((0, 60, 120) if target_id else (0,)):
+        # A projectile aimed at the target's middle can clip a rail or a ledge in between; aim a little higher on
+        # each retry until something lands on the target.
+        for offset in ((0, 40, 90) if target_id else (0,)):
             attempt = {"mode": "papyrus", "offsetZ": offset}
             cursor = manager.event_total
             cast = await native("Magic.castAt", refID=target_id, offsetZ=offset, **params)
