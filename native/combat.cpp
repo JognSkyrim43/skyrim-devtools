@@ -171,13 +171,17 @@ namespace
     }
 
     // The middle of what is drawn for `ref` (its world bound), or half its height above its origin without 3D.
-    RE::NiPoint3 AimPoint(RE::TESObjectREFR& ref)
+    // Aims at the upper half of the bound: an object half sunk into a bridge deck (MG01's admission stone)
+    // has its centre below the deck, and a projectile aimed there hits the deck.
+    RE::NiPoint3 AimPoint(RE::TESObjectREFR& ref, float offsetZ = 0.0f)
     {
         if (const auto node = ref.Get3D(); node && node->worldBound.radius > 0.0f) {
-            return node->worldBound.center;
+            auto point = node->worldBound.center;
+            point.z += std::min(node->worldBound.radius * 0.4f, 60.0f) + offsetZ;
+            return point;
         }
         auto point = ref.GetPosition();
-        point.z += std::max(ref.GetHeight(), 20.0f) * 0.5f;
+        point.z += std::max(ref.GetHeight(), 20.0f) * 0.6f + offsetZ;
         return point;
     }
 
@@ -572,9 +576,13 @@ DEVTOOLS_MODULE(Combat)
                                                std::to_string(static_cast<int>(cost)) + ")");
         }
         const bool concentration = spell->GetCastingType() == RE::MagicSystem::CastingType::kConcentration;
+        // A fire-and-forget spell casts only once its charge time has passed with the button held (Firebolt
+        // 0.5 s); released earlier, nothing happens. The default holds past the charge.
+        const auto charge = static_cast<std::int64_t>(spell->GetChargeTime() * 1000.0f);
         const auto hold = std::chrono::milliseconds(
-            std::clamp<std::int64_t>(Optional<std::int64_t>(params, "holdMs", concentration ? 2000 : 250), 50, 8000));
+            std::clamp<std::int64_t>(Optional<std::int64_t>(params, "holdMs", concentration ? 2000 : charge + 350), 50, 8000));
         Json out{ { "spell", Equipped(spell) }, { "concentration", concentration }, { "holdMs", hold.count() },
+            { "chargeMs", charge },
             { "magickaBefore", Round(magicka, 0) } };
         if (Optional<bool>(params, "face", true)) {
             if (const auto actor = ResolveTarget(params, player, defaultRadius)) {
@@ -593,10 +601,10 @@ DEVTOOLS_MODULE(Combat)
 
     // Aims at any reference, not only actors: an activator, a target dummy, a marker. Used before casting at it.
     Register("Magic.aimAt", [](const Json& params) {
-        AllowOnly(params, { "refID" });
+        AllowOnly(params, { "refID", "offsetZ" });
         auto& player = RequirePlayer();
         const auto target = RequireRef(params, "refID");
-        auto out = AimAtPoint(player, AimPoint(*target));
+        auto out = AimAtPoint(player, AimPoint(*target, Optional<float>(params, "offsetZ", 0.0f)));
         out["target"] = Hex(target->GetFormID());
         out["has3D"] = target->Get3D() != nullptr;
         return out;
@@ -606,7 +614,7 @@ DEVTOOLS_MODULE(Combat)
     // no animation, but a real projectile or touch effect, so OnHit, OnMagicEffectApply and hit events fire.
     // The fallback for scripted spell checks when pressing the cast button does not reach the target.
     Register("Magic.castAt", [](const Json& params) {
-        AllowOnly(params, { "name", "formID", "editorID", "refID", "source", "aim" });
+        AllowOnly(params, { "name", "formID", "editorID", "refID", "source", "aim", "offsetZ" });
         auto& player = RequirePlayer();
         RequireCombatReady(player);
         RE::SpellItem* spell = nullptr;
@@ -631,14 +639,18 @@ DEVTOOLS_MODULE(Combat)
             target = RequireRef(params, "refID");
             out["target"] = Hex(target->GetFormID());
             if (Optional(params, "aim", true)) {
-                out["aim"] = AimAtPoint(player, AimPoint(*target));
+                out["aim"] = AimAtPoint(player, AimPoint(*target, Optional<float>(params, "offsetZ", 0.0f)));
             }
         }
         const auto caster = player.GetMagicCaster(castingSource);
         if (!caster) {
             throw RpcError(code::notReady, "The player has no magic caster for that source yet");
         }
-        caster->CastSpellImmediate(spell, false, target, 1.0f, false, 0.0f, &player);
+        // An aimed (projectile) spell given a target flies at the target's origin, which can sit under a floor;
+        // once aimed, it flies along the player's aim instead, like a cast from the hand.
+        const bool alongAim = target && spell->GetDelivery() == RE::MagicSystem::Delivery::kAimed && out.contains("aim");
+        out["alongAim"] = alongAim;
+        caster->CastSpellImmediate(spell, false, alongAim ? nullptr : target, 1.0f, false, 0.0f, &player);
         out["cast"] = true;
         return out;
     }, { .thread = Thread::Main });

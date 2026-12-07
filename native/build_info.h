@@ -12,5 +12,6 @@ namespace devtools
     // Bumped whenever the client starts to depend on a method, parameter or reply field that older builds lack, so
     // the MCP server can say "the plugin is stale, redeploy it" instead of failing on a missing method later.
     // 3: Magic.aimAt / Magic.castAt, Dialogue.ready|start allowScene + scene details, Session.listSaves mtimeMs.
-    inline constexpr int kApiLevel = 3;
+    // 4: Magic.aimAt / Magic.castAt offsetZ (castAt casts aimed spells along the aim), Combat.cast charge-aware hold.
+    inline constexpr int kApiLevel = 4;
 }

@@ -85,6 +85,15 @@ async def watch(manager, cursor, spell_id, target_id, timeout_s):
         await asyncio.sleep(0.1)
 
 
+async def magicka_now(native):
+    """The player's current magicka (None when the state cannot be read)."""
+    try:
+        state = await native("Combat.state", limit=1)
+    except GameError:
+        return None
+    return ((state.get("player") or {}).get("magicka") or {}).get("cur")
+
+
 async def ensure_foreground(manager, focus):
     """Foreground state for input casting. Headless runs report foreground false but take plugin input."""
     snapshot = await manager.call("Events.snapshot")
@@ -169,6 +178,12 @@ def register(mcp, native, manager):
                     pressed = None
                 if pressed is not None:
                     attempt.update(await watch(manager, cursor, spell_int, target_int, timeout_s))
+                    # The spellCast event is not sent for every hand cast; spent magicka proves the cast happened.
+                    after = await magicka_now(native)
+                    before = pressed.get("magickaBefore")
+                    if after is not None and before is not None and after < before - 1:
+                        attempt["magickaSpent"] = round(before - after)
+                        attempt["castObserved"] = True
                 result["attempts"].append(attempt)
                 if pressed is not None and landed(attempt, target_int):
                     result["ok"] = True
@@ -181,14 +196,19 @@ def register(mcp, native, manager):
                                       "; mode=papyrus casts through the engine and fires the same script events")
                     return dumps(result)
 
-        attempt = {"mode": "papyrus"}
-        cursor = manager.event_total
-        cast = await native("Magic.castAt", refID=target_id, **params)
-        attempt["cast"] = cast
-        spell_int = form_int(cast.get("spell")) or spell_int
-        attempt.update(await watch(manager, cursor, spell_int, target_int, timeout_s))
-        result["attempts"].append(attempt)
-        result["ok"] = landed(attempt, target_int)
+        # A projectile aimed at the target's upper half can still clip a deck or a rail in between; aim a little
+        # higher each try until something lands on the target.
+        for offset in ((0, 60, 120) if target_id else (0,)):
+            attempt = {"mode": "papyrus", "offsetZ": offset}
+            cursor = manager.event_total
+            cast = await native("Magic.castAt", refID=target_id, offsetZ=offset, **params)
+            attempt["cast"] = cast
+            spell_int = form_int(cast.get("spell")) or spell_int
+            attempt.update(await watch(manager, cursor, spell_int, target_int, timeout_s))
+            result["attempts"].append(attempt)
+            result["ok"] = landed(attempt, target_int)
+            if result["ok"]:
+                break
         if result["ok"]:
             result["via"] = "papyrus"
         else:

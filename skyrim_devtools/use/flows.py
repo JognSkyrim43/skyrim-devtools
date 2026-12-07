@@ -135,14 +135,44 @@ def not_found_hint(npc, failure):
             "Pass a hex refID instead (quest_targets / quest_get show alias refs), or enable the NPC first.")
 
 
+async def wait_near(native, manager, ref_id, timeout_s, radius=1500):
+    """After a teleport onto an actor: wait until the world is loaded and the player is within `radius` of it.
+    The cell id from a lookup can be stale (unloaded persistent actors), so position decides, not the cell; an
+    NPC's forced greeting opening on arrival counts as arrived."""
+    began = time.monotonic()
+    deadline = began + max(1, min(180, timeout_s))
+    last = {}
+    while time.monotonic() < deadline:
+        try:
+            snapshot = await manager.call("Events.snapshot", timeout=3, retry_on_disconnect=False)
+            menus = {m.get("name") for m in snapshot.get("menus", [])}
+            loaded = snapshot.get("playable") and not snapshot.get("uiBusy") and "Fader Menu" not in menus                 and "Loading Menu" not in menus
+            if loaded:
+                me = await native("Player.state", retry_on_disconnect=False)
+                npc = await native("Ref.get", refID=ref_id, retry_on_disconnect=False)
+                if me.get("pos") and npc.get("pos"):
+                    last = {"distance": round(math.dist(me["pos"], npc["pos"])), "cell": me.get("cell")}
+                    if last["distance"] <= radius:
+                        return {"ok": True, "arrived": True, **last, "dialogueOpen": "Dialogue Menu" in menus,
+                                "waitedMs": round((time.monotonic() - began) * 1000)}
+        except TimeoutError:
+            pass
+        except GameError as error:
+            if error.rpc_code not in (-32004, -32008):
+                raise
+        await asyncio.sleep(0.25)
+    return {"ok": False, "arrived": False, "reason": "destination-not-ready", **last,
+            "waitedMs": round((time.monotonic() - began) * 1000)}
+
+
 async def teleport_near(native, manager, target, offset, timeout_s, close_greeting=True):
     """Teleport next to an actor (any cell), then step back `offset` units and face them; close a forced greeting."""
     result = await native("Player.teleport", refID=target["refID"], retry_on_disconnect=False)
-    cell = target.get("cell") or {}
-    arrival = await wait_for_arrival(manager, cell, cell.get("editorID"), timeout_s)
+    arrival = await wait_near(native, manager, target["refID"], timeout_s)
     result["arrival"] = arrival
     if not arrival["ok"]:
-        return {"ok": False, "reason": "destination-not-ready", **result}
+        return {"ok": False, "reason": "destination-not-ready", **result,
+                "hint": "the teleport did not settle next to the NPC; call snapshot to see the state, then retry"}
     npc = await native("Ref.get", refID=target["refID"])
     me = await native("Player.state")
     npc_pos, my_pos = npc.get("pos"), me.get("pos")
@@ -552,7 +582,7 @@ def register(mcp, native, manager, dismiss_popup_sweep):
                     else:
                         still_since = None
                 last_pos = pos
-                if still_since and gap is not None and gap <= distance + 150 and                         time.monotonic() - still_since >= idle_s:
+                if still_since and gap is not None and gap <= distance + 150 and time.monotonic() - still_since >= idle_s:
                     reason = "npc-stopped"
                     break
                 need_move = gap is None or gap > distance + 100
@@ -571,7 +601,7 @@ def register(mcp, native, manager, dismiss_popup_sweep):
                     nav_id = None
                 if not active and not need_move:
                     lost_ticks = 0
-                elif not active and nav.get("last", {}).get("state") == "failed":
+                elif not active and (nav.get("last") or {}).get("state") == "failed":
                     lost_ticks += 1
                     if lost_ticks >= 3:
                         reason, extra["navigation"] = "lost", nav.get("last")
