@@ -58,8 +58,10 @@ def _goal(goal):
 
 class PlayerMode:
     def __init__(self, recorder, enabled=None):
-        self.enabled = (os.environ.get("SKYRIM_USE_NAIVE", "").strip().casefold() in {"1", "on", "true"}
-                        if enabled is None else enabled)
+        from_env = os.environ.get("SKYRIM_USE_NAIVE", "").strip().casefold() in {"1", "on", "true"}
+        self.enabled = from_env if enabled is None else enabled
+        # a server started with SKYRIM_USE_NAIVE=1 enforces naive mode from launch: it cannot be turned off
+        self.locked = enabled is None and from_env
         self.recorder = recorder
         self.guard = False
         self.kit_used = False
@@ -525,7 +527,11 @@ def register(mcp, native, manager, mode, sleep_at_bed):
     async def naive_mode(on: bool | None = None) -> str:
         """Read, enable (on=true) or disable (on=false) naive mode, the blind-player guard that hides developer
         tools. Session setup stays allowed in it: game_profile, load_save, reload, game_save, list_saves. Turning it
-        off is logged in the transcript, so a report can show which steps used developer tools."""
+        off is logged in the transcript, so a report can show which steps used developer tools. A server started with
+        SKYRIM_USE_NAIVE=1 enforces it from launch: on=false is refused there (`locked` in the reply)."""
+        if on is False and mode.locked:
+            raise GameError("naive mode was enforced at launch (SKYRIM_USE_NAIVE=1) and cannot be turned off; "
+                            "restart the server without it for developer tools")
         if on is not None and on != mode.enabled:
             mode.enabled = bool(on)
             await mode.evidence(native, "naive-mode", {"enabled": mode.enabled})
@@ -533,7 +539,7 @@ def register(mcp, native, manager, mode, sleep_at_bed):
                 mode.start_monitor(native, manager)
             elif not mode.guard:
                 await mode.stop_monitor()
-        return output({"enabled": mode.enabled, "transcript": str(mode.transcript)})
+        return output({"enabled": mode.enabled, "locked": mode.locked, "transcript": str(mode.transcript)})
 
     @mcp.tool()
     async def journal_read(settle_ms: int = 0, wait_change: bool = False, max_wait_ms: int = 6000,

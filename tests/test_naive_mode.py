@@ -1,3 +1,4 @@
+import json
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,6 +38,31 @@ class GuardTests(unittest.TestCase):
     def test_dawn_after_sleep(self):
         for hour, expected in [(0, 6), (5.9, 1), (6, 24), (6.2, 24), (22, 8), (23.5, 7)]:
             self.assertEqual(player_mode.hours_to_dawn(hour), expected)
+
+
+class NaiveModeToggle(unittest.IsolatedAsyncioTestCase):
+
+    async def toggle(self, env, **args):
+        from test_use import Harness
+        with patch.dict("os.environ", {"SKYRIM_USE_NAIVE": env}):
+            harness = Harness()
+        self.addCleanup(harness.timelines.cleanup)
+        return json.loads(await harness.text("naive_mode", **args)), harness
+
+    async def test_a_runtime_switch_can_be_turned_off_again(self):
+        on, harness = await self.toggle("", on=True)
+        self.assertTrue(on["enabled"] and not on["locked"])
+        off = json.loads(await harness.text("naive_mode", on=False))
+        self.assertFalse(off["enabled"])
+        await harness.server.player_mode.stop_monitor()
+
+    async def test_a_server_started_with_the_env_var_refuses_to_turn_it_off(self):
+        state, harness = await self.toggle("1")
+        self.assertTrue(state["enabled"] and state["locked"])
+        with self.assertRaisesRegex(Exception, "enforced at launch"):
+            await harness.text("naive_mode", on=False)
+        self.assertTrue(json.loads(await harness.text("naive_mode"))["enabled"])
+        await harness.server.player_mode.stop_monitor()
 
 
 class VanillaRouteTests(unittest.IsolatedAsyncioTestCase):
