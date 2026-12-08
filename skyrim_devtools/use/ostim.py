@@ -323,13 +323,31 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
             await asyncio.sleep(0.7)
 
     @mcp.tool()
-    async def vn_state(timeout_s: float = 5, wait_s: float = 10) -> str:
+    async def vn_state(timeout_s: float = 5, wait_s: float = 10, wait: bool = False) -> str:
         """Inspect the live OStim VN overlay's story, beat, line, speaker, text, actor emotions and shown choices.
         Waits up to wait_s seconds (hard cap 60) for the overlay to appear (the first seconds of a story
         answer overlay-unavailable) before giving up; with no panel the reply carries storyState (story-ended /
         no-story-started) and storyPending (the booked story's place and hour window from the journal's [VN]
-        objective), so a tester never waits for a panel that is not coming. Requires OStim VN dev commands and access to its info-level log."""
-        return await vn_command("vn-state", timeout_s, wait_s=wait_s)
+        objective), so a tester never waits for a panel that is not coming. Requires OStim VN dev commands and access to its info-level log.
+        wait=true: one call waits (at least 45 s, or wait_s if larger, cap 60) until the story's first node is up (the
+        panel is open and the state names a beat or shows a line), instead of looping vn_state; a refusal other
+        than "no panel yet" returns at once."""
+        if not wait:
+            return await vn_command("vn-state", timeout_s, wait_s=wait_s)
+        budget = max(0.0, min(max(float(wait_s), 45.0), MAX_WAIT_S))
+        began = time.monotonic()
+        while True:
+            left = budget - (time.monotonic() - began)
+            reply = json.loads(await vn_command("vn-state", timeout_s, wait_s=max(left, 0)))
+            state = reply.get("state") if isinstance(reply.get("state"), dict) else {}
+            if reply.get("ok") and (state.get("beatId") or state.get("line") or state.get("text")):
+                reply["nodeUp"] = True
+                return json.dumps(reply)
+            left = budget - (time.monotonic() - began)
+            if left <= 0 or (not reply.get("ok") and reply.get("reason") != "overlay-unavailable"):
+                reply["nodeUp"] = False
+                return json.dumps(reply)
+            await asyncio.sleep(0.7)
 
     @mcp.tool()
     async def vn_next(timeout_s: float = 5, wait_s: float = 8, finish: bool = False) -> str:
