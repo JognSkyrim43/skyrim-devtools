@@ -53,17 +53,14 @@ class VnAdvance(Base):
 
 class ReplayIsTheEnd(VnAdvance):
 
-    async def test_a_lone_replay_choice_ends_the_story_and_runs_the_clean_end_checks(self):
-        self.methods("Actor.releaseHolds", "UI.listMenus")
-        self.socket.results["Actor.releaseHolds"] = {"released": []}
-        self.socket.results["UI.listMenus"] = [[]]
-        panel = [read("Fin.", choices=["Replay"]), {"ok": True, "open": False}]
-        self.script(panel)
+    async def test_a_lone_replay_choice_stops_with_the_panel_open(self):
+        self.script([read("Fin.", choices=["Replay"])])
         reply = await self.tool("vn_advance", until="end", beats=False)
         self.assertEqual(reply["stopped"], "end")
-        self.assertTrue(reply["cleanEnd"]["clean"], reply)
-        self.assertIn("Replay", reply["endChoiceNote"])
-        self.assertEqual(self.called("VN.overlay")[-1]["action"], "read")
+        self.assertTrue(reply["end"])
+        self.assertEqual(reply["choices"], [{"index": 1, "text": "Replay"}])
+        self.assertNotIn("cleanEnd", reply)
+        self.assertEqual([c["action"] for c in self.called("VN.overlay")], ["read"])
 
     async def test_finish_is_picked_when_offered(self):
         self.methods("Actor.releaseHolds", "UI.listMenus")

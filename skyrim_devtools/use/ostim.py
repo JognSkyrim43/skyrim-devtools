@@ -629,7 +629,8 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
         since only a pick can go on: stopped=choice); until=beat:<id> stops once that beat is showing.
         read=true returns `lines` [{beat, speaker, text}] for every distinct line shown (read=false: only the
         count). beats=false skips the beat lookup (OSVCall vn-state per new line; 3 failures turn it off).
-        At the end it returns `endBeat` and `cleanEnd`: panelClosed, menusClosed, threadEnded (OSVCall playing
+        A lone Replay at the story's end stops with end:true, the Replay choice in `choices` and the panel still
+        open (vn_pick index=1 replays; vn_next finish=true closes it). Otherwise at the end it returns `endBeat` and `cleanEnd`: panelClosed, menusClosed, threadEnded (OSVCall playing
         empty), actorsReleased (holds left by actor_relocate hold / osv_setup are released now, listed in
         releasedNow; release_held=false leaves them). Other stops: panel-closed (ended, checked the same way),
         timeout, max-steps, stalled (Next stays unavailable ~16 s), menu-open (a game menu covers the panel),
@@ -690,13 +691,17 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                 return json.dumps(finish("beat", reached=target))
             options = entry_choices(shown)
             if options and all(TERMINAL_CHOICE.match(o["text"] or "") for o in options):
-                # the lone Replay/Finish button OStim VN shows at every story end: a player closes it, so this is the end
+                # the lone Replay/Finish button OStim VN shows at every story end
                 closer = next((o for o in options if FINISH_CHOICE.match(o["text"] or "")), None)
-                note = None
-                if closer is not None:
-                    picked = await native("VN.overlay", action="pick", text=closer["text"], retry_on_disconnect=False)
-                    note = f"picked {closer['text']!r} as a player would" if picked.get("ok") else None
-                if note is None:  # only Replay: Next closes the panel
+                if closer is None:
+                    # only Replay: stop here with the panel open, so a tester can still pick Replay (vn_pick) or close
+                    # the panel (vn_next finish=true); closing it for them made Replay unreachable
+                    return json.dumps(finish("end", end=True, endBeat=beat, choices=options, panelOpen=True,
+                                             endChoiceNote="only Replay is offered; the panel is left open",
+                                             hint="vn_pick index=1 replays; vn_next finish=true closes the panel and applies the story's end"))
+                picked = await native("VN.overlay", action="pick", text=closer["text"], retry_on_disconnect=False)
+                note = f"picked {closer['text']!r} as a player would" if picked.get("ok") else None
+                if note is None:
                     await native("VN.overlay", action="forward", retry_on_disconnect=False)
                     note = f"end choices {[o['text'] for o in options]} left alone; Next pressed to close the panel"
                 await asyncio.sleep(0.5)
