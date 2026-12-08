@@ -21,6 +21,9 @@ SW_MINIMIZE = 6
 SW_RESTORE = 9
 GW_OWNER = 4
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+WM_CLOSE = 0x0010
+# Windows the helper never minimises: the desktop shell has no title worth hiding and is not a popup.
+SHELL_IMAGES = {"explorer.exe", "searchhost.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe"}
 
 
 class Win32:
@@ -44,6 +47,7 @@ class Win32:
         self.user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
         self.user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
         self.user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        self.user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
         self.user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
         self.kernel32.OpenProcess.restype = wintypes.HANDLE
         self.kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -103,6 +107,10 @@ class Win32:
         """Posts the request; unlike ShowWindow it does not wait for the game's message loop."""
         self.user32.ShowWindowAsync(hwnd, command)
 
+    def post_close(self, hwnd):
+        """Ask a window to close (WM_CLOSE, as its X button does); never terminates a process."""
+        self.user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+
     def current_thread(self):
         return self.kernel32.GetCurrentThreadId()
 
@@ -131,9 +139,12 @@ def find_game_window(api, pid=None):
 def _state(api, hwnd, **extra):
     owner, owner_pid, _, owner_title, _, _ = api.foreground()
     _, game_pid, *_ = api.describe(hwnd) if hwnd else (0, 0)
-    return {"ok": bool(hwnd) and owner == hwnd, "foreground": bool(hwnd) and owner == hwnd,
-            "foregroundPid": owner_pid, "foregroundTitle": owner_title, "gamePid": game_pid,
-            "headless": False, "where": "host", **extra}
+    out = {"ok": bool(hwnd) and owner == hwnd, "foreground": bool(hwnd) and owner == hwnd,
+           "foregroundPid": owner_pid, "foregroundTitle": owner_title, "gamePid": game_pid,
+           "headless": False, "where": "host", **extra}
+    if hwnd and owner != hwnd and owner_pid:
+        out["foregroundImage"] = api.image_name(owner_pid)
+    return out
 
 
 def _settle(api, hwnd, seconds=0.4, sleep=time.sleep):
@@ -178,7 +189,25 @@ def focus_window(api=None, pid=None, sleep=time.sleep):
         sleep(0.25)
         api.set_foreground(hwnd)
         _settle(api, hwnd, sleep=sleep)
-    return {**_state(api, hwnd), "method": method}
+    extra = {}
+    if api.foreground()[0] != hwnd:
+        # A foreign window (a Windows update popup, a toast host, an installer) still holds the foreground and
+        # refuses to hand it over. Minimise it (never close or kill it: it is the user's), then ask again.
+        owner, owner_pid, _, owner_title, _, _ = api.foreground()
+        image = api.image_name(owner_pid) if owner_pid else ""
+        extra["blockedBy"] = {"image": image, "title": owner_title, "pid": owner_pid}
+        if owner and image not in SHELL_IMAGES and not api.is_hung(owner):
+            api.show_async(owner, SW_MINIMIZE)
+            sleep(0.3)
+            api.set_foreground(hwnd)
+            if _settle(api, hwnd, sleep=sleep):
+                method = "minimized-foreign-window"
+                extra["minimized"] = extra["blockedBy"]
+        if api.foreground()[0] != hwnd:
+            extra["hint"] = (f"{image or 'a foreign process'} ({owner_title or 'no title'}, pid {owner_pid}) holds the "
+                             "foreground and would not give it up. Dismiss it by hand (a Windows update/notification "
+                             "popup), or Alt-Tab to Skyrim once; then call game_focus again.")
+    return {**_state(api, hwnd), "method": method, **extra}
 
 
 async def focus_game(pid=None, timeout=6.0):

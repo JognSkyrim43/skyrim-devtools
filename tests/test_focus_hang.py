@@ -162,11 +162,11 @@ class HangEvidenceTests(unittest.TestCase):
 
         async def scenario():
             with patch.object(hang.asyncio, "sleep", new=quick_sleep):
-                return await hang.thread_dump(root, press=press, wait=5)
+                return await hang.thread_dump(root, press=press, wait=5, close_viewer=lambda name: 1)
 
         result = run(scenario())
         self.assertEqual(pressed, [(17, 16, 123)])
-        self.assertEqual(result, {"file": "threaddump-20261206-130000.log"})
+        self.assertEqual(result, {"file": "threaddump-20261206-130000.log", "viewerClosed": 1})
 
     def test_thread_dump_reports_when_no_file_appears(self):
         root = self.folder()
@@ -213,14 +213,15 @@ class ManagerEvidenceTests(unittest.TestCase):
                 return await original(session_id, grace)
 
             h.host.stop = stop
-            with patch.object(hang, "press_keys", press), patch.object(hang.asyncio, "sleep", new=quick_sleep):
+            with patch.object(hang, "press_keys", press), patch.object(hang.asyncio, "sleep", new=quick_sleep), \
+                    patch.object(hang, "close_dump_viewers", lambda name: None):
                 return json.loads(await h.text("game_stop"))
 
         result = run(scenario())
         self.assertEqual(order, [("host.stop", 1)])  # the dump was requested before the host killed anything
         evidence = result["hangEvidence"]
         self.assertTrue(evidence["notResponding"])
-        self.assertEqual(evidence["threadDump"], {"file": "threaddump-1.log"})
+        self.assertEqual(evidence["threadDump"], {"file": "threaddump-1.log", "viewerClosed": None})
         saved = runs / SESSION / "evidence" / "skse-stop"
         self.assertEqual((saved / "OStimVN.log").read_text(), "scene")
         self.assertEqual((saved / "threaddump-1.log").read_text(), "threads")

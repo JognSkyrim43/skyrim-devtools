@@ -1,0 +1,205 @@
+"""find_door and go_to_location: reach a named interior (or any place a load door leads to) from where the player is.
+
+nav_places only knows map locations, so "Hall of Attainment" or "Hall of Countenance" never showed up and a tester
+tried door after door. Every load door knows where it leads (Ref.get destination), so these tools read that for
+the doors around the player, match it against a name, and walk or teleport to the door and take it. When no door
+here leads there but the player stands inside, they leave through the exit door and look again (a few hops).
+"""
+
+import asyncio
+import json
+import time
+from contextlib import suppress
+
+from . import flows
+from .manager import GameError, input_ready
+
+MAX_SCAN = 120
+
+
+def dumps(value):
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
+def haystack(dest, door_name=None):
+    """Every name a door destination goes by, lower-cased."""
+    return [str(v).casefold() for v in (dest.get("cell"), dest.get("cellEditorID"), dest.get("location"),
+                                        door_name) if v]
+
+
+def name_matches(wanted, dest, door_name=None):
+    """0 = no match, 1 = partial, 2 = exact, 3 = exact on the destination cell. Words may come in any order."""
+    wanted = wanted.casefold().strip()
+    if not wanted:
+        return 0
+    names = haystack(dest, door_name)
+    exact_cell = {str(dest.get("cell") or "").casefold(), str(dest.get("cellEditorID") or "").casefold()}
+    if wanted in exact_cell:
+        return 3
+    if wanted in names:
+        return 2
+    if any(wanted in n for n in names):
+        return 1
+    parts = wanted.split()
+    if len(parts) > 1 and any(all(p in n for p in parts) for n in names):
+        return 1
+    return 0
+
+
+async def scan_doors(native, radius=20000, limit=MAX_SCAN):
+    """Load doors around the player with what they lead to: [{door, name, distance, dest}], nearest first."""
+    nearby = await native("Nav.nearby", radius=radius, kind="door", limit=200)
+    out = []
+    for door in [r for r in nearby.get("refs", []) if r.get("loadDoor")][:limit]:
+        try:
+            info = await native("Ref.get", refID=door["refID"])
+        except GameError:
+            continue
+        dest = dict(info.get("destination") or {})
+        if not dest.get("cell") and not dest.get("cellEditorID") and dest.get("doorRefID"):
+            # The far side's cell is not loaded, so the door cannot name it; the door on that side can.
+            with suppress(GameError):
+                far = (await native("Ref.get", refID=dest["doorRefID"])).get("cell") or {}
+                dest.update(cell=far.get("name"), cellEditorID=far.get("editorID"), interior=far.get("interior"))
+        if dest.get("interior") is None and dest.get("worldspace"):
+            dest["interior"] = False  # a destination in a worldspace is an exterior
+        if not dest.get("resolved", True) and not dest.get("cell") and not dest.get("cellEditorID"):
+            continue
+        out.append({"door": door["refID"], "name": door.get("name"), "distance": door.get("distance"),
+                    "dest": dest, "pos": info.get("pos")})
+    return out
+
+
+def best_door(doors, wanted):
+    scored = [(name_matches(wanted, d["dest"], d.get("name")), -(d.get("distance") or 0), d) for d in doors]
+    scored = [s for s in scored if s[0]]
+    if not scored:
+        return None
+    return max(scored, key=lambda s: (s[0], s[1]))[2]
+
+
+def summarize(doors, limit=12):
+    return [{"door": d["door"], "name": d.get("name"), "leadsTo": d["dest"].get("cell") or d["dest"].get("cellEditorID"),
+             "interior": d["dest"].get("interior"), "distance": d.get("distance")} for d in doors[:limit]]
+
+
+def cell_matches(wanted, cell):
+    wanted = wanted.casefold().strip()
+    return bool(cell) and wanted in {str(cell.get("name") or "").casefold(), str(cell.get("editorID") or "").casefold()}
+
+
+async def take_door(native, manager, door, deadline):
+    """Walk to a load door and activate it (a closed door can stall a walk: then teleport onto it and activate).
+    Returns {ok, via, ...} after the new cell is loaded and playable."""
+    before = (await native("Player.state")).get("cell") or {}
+    trip = {"door": door}
+    walk = await flows.walk_to_goal(native, manager, {"refID": door, "radius": 90},
+                                    max(5, min(45, deadline - time.monotonic())), activate=True)
+    trip["via"] = "walk"
+    if not walk.get("ok"):
+        trip.update(walkFailed=walk.get("reason"), via="teleport")
+        await native("Player.teleport", refID=door)
+        await flows.wait_near(native, manager, door, 15, radius=400)
+        with suppress(GameError):
+            await native("Ref.activate", refID=door, force=True)
+    end = min(deadline, time.monotonic() + 30)
+    while time.monotonic() < end:
+        await asyncio.sleep(0.3)
+        try:
+            me = await native("Player.state", retry_on_disconnect=False)
+            cell = me.get("cell") or {}
+            if cell.get("formID") != before.get("formID"):
+                if input_ready(await manager.call("Events.snapshot")):
+                    return {"ok": True, **trip, "cell": cell, "pos": me.get("pos")}
+        except (GameError, TimeoutError):
+            continue
+    # one more try: walking stopped short of the door
+    with suppress(GameError):
+        await native("Ref.activate", refID=door, force=True)
+    await asyncio.sleep(2)
+    me = await native("Player.state")
+    if (me.get("cell") or {}).get("formID") != before.get("formID"):
+        return {"ok": True, **trip, "cell": me.get("cell"), "pos": me.get("pos")}
+    return {"ok": False, **trip, "reason": "door-did-not-open",
+            "hint": "the door did not load a new cell (locked? an open menu or message box?): check snapshot"}
+
+
+async def go_to_location_impl(native, manager, name, timeout_s, hops, enter):
+    deadline = time.monotonic() + timeout_s
+    result = {"ok": False, "name": name, "steps": []}
+    me = await native("Player.state")
+    if cell_matches(name, me.get("cell")):
+        return {**result, "ok": True, "reason": "already-there", "cell": me.get("cell")}
+    for hop in range(hops):
+        if time.monotonic() >= deadline:
+            result["reason"] = "timeout"
+            break
+        doors = await scan_doors(native)
+        door = best_door(doors, name)
+        here = (await native("Player.state")).get("cell") or {}
+        step = {"cell": here.get("name") or here.get("editorID"), "doorsSeen": len(doors)}
+        result["steps"].append(step)
+        if door:
+            step.update(door=door["door"], leadsTo=door["dest"].get("cell"), distance=door.get("distance"))
+            if not enter:
+                result.update(ok=True, reason="found", door=door["door"], leadsTo=door["dest"],
+                              pos=door.get("pos"), cell=here)
+                return result
+            entered = await take_door(native, manager, door["door"], deadline)
+            step["entered"] = {k: entered.get(k) for k in ("ok", "via", "walkFailed", "reason")}
+            if not entered["ok"]:
+                result.update(reason=entered["reason"], hint=entered.get("hint"))
+                return result
+            cell = entered.get("cell") or {}
+            result.update(ok=True, reason="arrived", cell=cell, pos=entered.get("pos"))
+            if not cell_matches(name, cell):
+                result["note"] = f"arrived in {cell.get('name') or cell.get('editorID')!r}, a close match for {name!r}"
+            return result
+        # nothing here leads there: from inside a building, leave by the exit door and look again
+        exits = [d for d in doors if d["dest"].get("interior") is False]
+        if not here.get("interior") or not exits:
+            result["doorsSeen"] = summarize(doors)
+            result["reason"] = "no-door-found"
+            result["hint"] = (f"no load door within 20000 units of here leads to {name!r}. doorsSeen lists where the "
+                              "doors lead; go to the area that holds the place (travel_to_npc, nav_goto) and call "
+                              "again, or use center_on_cell if you know the cell editor ID")
+            return result
+        step["exit"] = exits[0]["door"]
+        left = await take_door(native, manager, exits[0]["door"], deadline)
+        if not left["ok"]:
+            result.update(reason=left["reason"], hint=left.get("hint"))
+            return result
+    result.setdefault("reason", "too-many-hops")
+    return result
+
+
+def register(mcp, native, manager):
+    @mcp.tool()
+    async def find_door(name: str, radius: float = 20000) -> str:
+        """List the load doors around the player whose destination matches `name` (a cell name or editor ID,
+        a location name, or the door's own name; case-insensitive, partial words ok), best match first, each with
+        what it leads to and its distance. Moves nothing. Use it to learn which door goes to the Hall of
+        Attainment before walking; go_to_location does the walk too."""
+        doors = await scan_doors(native, min(20000, max(100, radius)))
+        scored = sorted(((name_matches(name, d["dest"], d.get("name")), d) for d in doors),
+                        key=lambda s: (-s[0], s[1].get("distance") or 0))
+        found = [{"door": d["door"], "name": d.get("name"), "leadsTo": d["dest"].get("cell"),
+                  "cellEditorID": d["dest"].get("cellEditorID"), "interior": d["dest"].get("interior"),
+                  "distance": d.get("distance"), "pos": d.get("pos"), "match": score} for score, d in scored if score]
+        out = {"ok": bool(found), "name": name, "doors": found, "doorsSeen": len(doors)}
+        if not found:
+            out["leadsToSeen"] = summarize(doors)
+            out["hint"] = "no door here leads there; go_to_location also leaves a building and looks again"
+        return dumps(out)
+
+    @mcp.tool()
+    async def go_to_location(name: str, timeout_s: float = 90, hops: int = 3, enter: bool = True) -> str:
+        """Go to a named place through doors: resolves `name` (an interior such as "Hall of Attainment", a cell
+        editor ID or a location name) to the load door near the player that leads there, walks to it (teleports
+        onto a door the walk cannot reach), activates it and waits for the new cell to be playable. When no door
+        here leads there and the player is inside a building, it leaves by the exit door and looks again (up to
+        `hops`). enter=false only reports the door. Fails within timeout_s (1-300) with the step it got stuck
+        on, the doors it saw and the next thing to try. Never teleports across the map."""
+        if not 1 <= timeout_s <= 300 or not 1 <= hops <= 5:
+            raise GameError("timeout_s is 1-300 and hops 1-5")
+        return dumps(await go_to_location_impl(native, manager, name, timeout_s, hops, enter))

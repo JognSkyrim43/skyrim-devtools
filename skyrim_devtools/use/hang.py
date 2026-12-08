@@ -33,11 +33,42 @@ def press_keys(keys):
         time.sleep(0.03)
 
 
+VIEWER_IMAGES = {"notepad.exe", "notepad++.exe", "wordpad.exe", "code.exe"}
+VIEWER_WAIT_SECONDS = 12.0
+
+
+def close_dump_viewers(name, api=None, wait=VIEWER_WAIT_SECONDS, sleep=time.sleep):
+    """CrashLogger opens a new dump in the default text viewer (Auto Open Crash Log) and that window takes the
+    foreground from a windowed game. Close the viewer windows that show this very file (title holds its name):
+    the file stays on disk, nothing else is touched. Returns how many windows were closed."""
+    from .focus import Win32
+
+    try:
+        api = api or Win32()
+        stem = Path(name).stem.casefold()
+        closed = set()
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            for hwnd, pid, _, title, visible, _owned in api.windows():
+                if hwnd in closed or not visible or stem not in title.casefold():
+                    continue
+                if api.image_name(pid) in VIEWER_IMAGES:
+                    api.post_close(hwnd)
+                    closed.add(hwnd)
+            if closed:
+                sleep(0.3)
+                return len(closed)
+            sleep(0.25)
+        return 0
+    except Exception:
+        return 0
+
+
 def _dumps(folder):
     return {p.name: p.stat().st_mtime_ns for p in Path(folder).glob(DUMP_PATTERN) if p.is_file()}
 
 
-async def thread_dump(folder, keys=THREAD_DUMP_KEYS, wait=None, press=None):
+async def thread_dump(folder, keys=THREAD_DUMP_KEYS, wait=None, press=None, close_viewer="auto"):
     """Trigger CrashLogger's thread dump and wait for its file (threaddump-*.log) in the crash-log folder.
     Returns {"file": name} or {"error": reason}; never raises."""
     press = press or press_keys
@@ -50,7 +81,12 @@ async def thread_dump(folder, keys=THREAD_DUMP_KEYS, wait=None, press=None):
             fresh = [name for name, stamp in _dumps(folder).items() if before.get(name) != stamp]
             if fresh:
                 await asyncio.sleep(0.5)  # the file is still being written when it first appears
-                return {"file": sorted(fresh)[-1]}
+                name = sorted(fresh)[-1]
+                out = {"file": name}
+                viewer = close_dump_viewers if close_viewer == "auto" else close_viewer
+                if viewer:
+                    out["viewerClosed"] = await asyncio.to_thread(viewer, name)
+                return out
             if time.monotonic() >= deadline:
                 return {"error": f"no threaddump-* file appeared within {wait:g} s; check Thread Dump Hotkey in "
                                  "CrashLogger.ini and that the game process still exists"}

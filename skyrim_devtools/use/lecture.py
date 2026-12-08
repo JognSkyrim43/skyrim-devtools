@@ -10,6 +10,7 @@ subtitle or a quest stage says it worked.
 
 import asyncio
 import json
+import math
 import time
 from contextlib import suppress
 
@@ -49,12 +50,18 @@ async def quest_stage(native, quest):
     return None
 
 
-async def watch_hud(native, manager, cursor, wanted, timeout_s, stage_check=None):
+async def watch_hud(native, manager, cursor, wanted, timeout_s, stage_check=None, tick=None, tick_every=20.0):
     """Wait for a subtitle containing `wanted` after `cursor` (or stage_check() turning true). Returns the entry,
-    {"stage": ...} for a stage, or None on timeout."""
+    {"stage": ...} for a stage, or None on timeout. `tick` (an async callable) runs every `tick_every` seconds
+    while waiting, for a scene that needs the player to be re-placed."""
     deadline = time.monotonic() + timeout_s
     seq = cursor["seq"]
+    next_tick = time.monotonic() + tick_every
     while time.monotonic() < deadline:
+        if tick and time.monotonic() >= next_tick:
+            next_tick = time.monotonic() + tick_every
+            with suppress(GameError):
+                await tick()
         state = await native("UI.hudHistory", since=seq, limit=64)
         for entry in state.get("entries", []):
             if matches(entry, wanted):
@@ -69,7 +76,7 @@ async def watch_hud(native, manager, cursor, wanted, timeout_s, stage_check=None
 
 
 async def cast_when_subtitle_impl(native, manager, spell, text, hand, hold_s, release_text, release_quest,
-                                  release_stage, stand_at, face, timeout_s, full_magicka):
+                                  release_stage, stand_at, face, timeout_s, full_magicka, restand=None):
     if hand not in HAND_CONTROL:
         raise GameError("hand is right or left")
     snapshot = await manager.call("Events.snapshot")
@@ -89,7 +96,15 @@ async def cast_when_subtitle_impl(native, manager, spell, text, hand, hold_s, re
     if face:
         await native("Combat.face", refID=hex_ref(face))
         result["steps"].append({"face": hex_ref(face)})
-    equipped = await native("Combat.equip", hand=hand, name=spell)
+    try:
+        equipped = await native("Combat.equip", hand=hand, name=spell)
+    except GameError as error:
+        if "Nothing in the inventory" in str(error):
+            result.update(reason="spell-unknown", step="equip", hint=(
+                f"{spell!r} is not in the spell list or inventory. For the lecture's Lesser Ward take the topic "
+                "'I don't know any Ward spells' with Tolfdir first (attend_lecture does)."))
+            return result
+        raise
     result["equipped"] = equipped.get("equipped")
     if full_magicka:
         await native("Console.execute", command="player.restoreav magicka 9999", target="none")
@@ -101,7 +116,7 @@ async def cast_when_subtitle_impl(native, manager, spell, text, hand, hold_s, re
     await native("Combat.draw", on=True)
     mark = await native("UI.hudHistory", mark=True)
     cursor = {"seq": mark["cursor"]}
-    seen = await watch_hud(native, manager, cursor, text, timeout_s)
+    seen = await watch_hud(native, manager, cursor, text, timeout_s, tick=restand)
     if not seen:
         result.update(reason="subtitle-not-seen", hint=(
             f"no subtitle containing {text!r} appeared within {timeout_s:.0f} s. hud_text shows what was said; the "
@@ -158,35 +173,111 @@ def register(mcp, native, manager, mode):
                                                        full_magicka))
 
     @mcp.tool()
-    async def attend_lecture(spell: str = "Lesser Ward", timeout_s: float = 420, topics: list[str] | None = None,
+    async def attend_lecture(spell: str = "Lesser Ward", timeout_s: float = 120, topics: list[str] | None = None,
                              stand_at: str = LECTURE_SPOT, face: str = TOLFDIR, hold_s: float = 40) -> str:
-        """The vanilla College lecture of MG01 (First Lessons) in one call: finishes any open Tolfdir conversation
-        (picks `topics` in order, else the first topic until it closes), stands at the lecture marker, equips
-        `spell` in the left hand, faces Tolfdir, fills magicka, then casts right after "cast the ward spell" and
-        holds until "Excellent" or MG01 stage 200. Start it in the Hall of the Elements with the lecture running
-        (entering the hall starts it). Reply as cast_when_subtitle plus the MG01 stage before and after."""
-        if not 10 <= timeout_s <= 900:
-            raise GameError("timeout_s is 10-900")
+        """The vanilla College lecture of MG01 (First Lessons) in one call, bounded by timeout_s (default 120,
+        10-300): takes the dialogue topics it needs (`topics` in order, else the "I don't know any Ward spells"
+        topic that gives the Lesser Ward, else the first topic), opens Tolfdir's conversation itself when the
+        spell is still missing, walks to the lecture marker (teleports when the walk fails; re-stands and faces him
+        every 20 s because the scene waits for the player at that spot), equips `spell` in the left hand, fills
+        magicka, then casts right after "cast the ward spell" and holds until "Excellent" or MG01 stage 200.
+        Start it in the Hall of the Elements (go_to_location "Hall of the Elements"). It never waits past
+        timeout_s: on failure the reply has `stuckAt` (the step), what it did (`steps`) and a hint. Reply as
+        cast_when_subtitle plus the MG01 stage before and after and the topics taken (`conversation`)."""
+        if not 10 <= timeout_s <= 300:
+            raise GameError("timeout_s is 10-300")
         async with mode.action:
+            began = time.monotonic()
+            deadline = began + timeout_s
+            steps = []
+            progress = {"step": "start"}
+
+            def left():
+                return max(1.0, deadline - time.monotonic())
+
+            def fail(reason, hint, **more):
+                return dumps({"ok": False, "reason": reason, "stuckAt": progress["step"], "steps": steps,
+                              "elapsedS": round(time.monotonic() - began, 1), "hint": hint, **more})
+
+            progress["step"] = "check-quest"
             before = await quest_stage(native, "MG01")
             if before is not None and before >= 200:
                 return dumps({"ok": True, "reason": "already-done", "MG01": before})
+
+            async def knows_spell():
+                with suppress(GameError):
+                    known = await native("Player.spells", kind="spell", limit=500)
+                    return any(spell.casefold() in str(entry.get("name") or "").casefold()
+                               for entry in known.get("spells", []))
+                return False
+
             opening = []
-            for _ in range(8):
+            progress["step"] = "conversation"
+            for _ in range(10):
+                if time.monotonic() >= deadline:
+                    return fail("timeout", "ran out of time in the Tolfdir conversation: dialogue_state shows where it "
+                                "stands; pass topics=[...] for the exact topics", conversation=opening)
                 state = await native("Dialogue.state")
                 if not state.get("open"):
-                    break
+                    if opening or await knows_spell():
+                        break
+                    # The Ward only exists after its topic: open the conversation with Tolfdir to get it.
+                    steps.append("open-conversation")
+                    started = await flows.open_dialogue(manager, native, hex_ref(face), allow_scene=True,
+                                                        name="Tolfdir")
+                    if not started.get("opened"):
+                        return fail("conversation-did-not-open", (
+                            f"the spell {spell!r} is missing and Tolfdir's conversation would not open "
+                            f"({started.get('reason')}). Stand in the Hall of the Elements with the lecture running "
+                            "(go_to_location), or talk_to Tolfdir yourself and pick 'I don't know any Ward spells'."))
+                    await native("Dialogue.waitIdle", skip=True, since=state.get("cursor"))
+                    opening.append(None)
+                    continue
                 if state.get("topics"):
-                    wanted = topics[len(opening)] if topics and len(opening) < len(topics) else None
-                    picked = await native("Dialogue.select", **({"text": wanted} if wanted else {"index": 0}))
+                    texts = [str(t.get("text") if isinstance(t, dict) else t) for t in state["topics"]]
+                    wanted = None
+                    if topics and len([o for o in opening if o]) < len(topics):
+                        wanted = topics[len([o for o in opening if o])]
+                    elif not await knows_spell():
+                        wanted = next((t for t in texts if "ward" in t.casefold()), None)
+                    args = {"text": wanted} if wanted else {"index": 0}
+                    picked = await native("Dialogue.select", **args)
                     opening.append(picked.get("text"))
+                    steps.append(f"topic: {picked.get('text')}")
                     await flows.reply_after_select(native, picked, True)
                 else:
                     await native("Dialogue.waitIdle", skip=True, since=state.get("cursor"))
             with suppress(GameError):
                 await native("Dialogue.close")
+            progress["step"] = "spell"
+            if not await knows_spell():
+                return fail("spell-unknown", (
+                    f"{spell!r} is still not known after the conversation. Take the topic 'I don't know any Ward "
+                    "spells' (talk_to Tolfdir topics=['I don\'t know any Ward spells']) or add it with the console."),
+                    conversation=opening)
+            spot = hex_ref(stand_at)
+
+            async def restand():
+                me = await native("Player.state")
+                target = await native("Ref.get", refID=spot)
+                if me.get("pos") and target.get("pos") and math.dist(me["pos"], target["pos"]) > 200:
+                    await native("Player.teleport", refID=spot)
+                    await flows.wait_near(native, manager, spot, 10, radius=400)
+                await native("Combat.face", refID=hex_ref(face))
+
+            progress["step"] = "stand-at-spot"
+            steps.append("stand at the lecture marker")
+            with suppress(GameError):
+                await restand()
+            progress["step"] = "wait-for-cue"
             result = await cast_when_subtitle_impl(
-                native, manager, spell, DEFAULT_SUBTITLE, "left", hold_s, DEFAULT_RELEASE, "MG01", 200, stand_at, face,
-                timeout_s, True)
-            result.update(MG01Before=before, conversation=opening)
+                native, manager, spell, DEFAULT_SUBTITLE, "left", hold_s, DEFAULT_RELEASE, "MG01", 200, None, face,
+                left(), True, restand=restand)
+            if not result.get("ok"):
+                result["stuckAt"] = progress["step"] if result.get("reason") == "subtitle-not-seen" else result.get("step", "cast")
+                result["hint"] = (result.get("hint") or "") + (
+                    " The lecture scene waits for the player at the marker and Tolfdir facing him; attend_lecture "
+                    "re-stands every 20 s, so the scene itself may not be running (quest_get MG01, hud_text).")
+            result.update(MG01Before=before, MG01After=await quest_stage(native, "MG01"), conversation=opening,
+                          steps=steps, elapsedS=round(time.monotonic() - began, 1))
             return dumps(result)

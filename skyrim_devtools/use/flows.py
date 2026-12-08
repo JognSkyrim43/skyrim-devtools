@@ -344,8 +344,9 @@ def quest_failures(quest, stage=None, min_stage=None, status=None, objectives=No
     return failures + objective_failures(quest.get("objectives") or [], objectives)
 
 
-async def wait_for_arrival(manager, destination, editor_id, timeout_s, target_pos=None, tolerance=0):
-    """Wait for the actual destination and usable world input after an engine move."""
+async def wait_for_arrival(manager, destination, editor_id, timeout_s, target_pos=None, tolerance=0, epoch=None):
+    """Wait for the actual destination and usable world input after an engine move. With `epoch` (the loadEpoch
+    before the move), a save load that happens meanwhile ends the wait with reason save-reloaded."""
     began = time.monotonic()
     deadline = began + max(0, min(180, timeout_s))
     state = {}
@@ -361,6 +362,13 @@ async def wait_for_arrival(manager, destination, editor_id, timeout_s, target_po
                 in_cell = bool(editor_id) and (current.get("editorID") or "").casefold() == editor_id.casefold()
             position_ok = target_pos is None or (
                 state["pos"] is not None and math.dist(target_pos, state["pos"]) <= tolerance)
+            if epoch is not None:
+                seen = (await manager.call("Events.snapshot", timeout=budget, retry_on_disconnect=False)).get("loadEpoch")
+                if seen is not None and seen != epoch:
+                    return {"ok": False, "arrived": False, "reason": "save-reloaded", "player": state,
+                            "loadEpochBefore": epoch, "loadEpochAfter": seen,
+                            "hint": reload_hint(),
+                            "waitedMs": round((time.monotonic() - began) * 1000)}
             if in_cell and position_ok:
                 snapshot = await manager.call("Events.snapshot", timeout=budget, retry_on_disconnect=False)
                 if input_ready(snapshot):
@@ -376,6 +384,28 @@ async def wait_for_arrival(manager, destination, editor_id, timeout_s, target_po
             return {"ok": False, "arrived": False, "reason": "destination-not-ready", "player": state,
                     "waitedMs": round((time.monotonic() - began) * 1000)}
         await asyncio.sleep(min(0.2, remaining))
+
+
+def reload_hint():
+    return ("the game loaded a save while moving (not this tool: Skyrim reloads the last save when the player dies, "
+            "e.g. by falling through unloaded ground after a teleport into a cell that is not ready). Game time, "
+            "quest stages and scene state went back to that save: check player_state and quest_get before going "
+            "on. Reach far places through doors (go_to_location), travel_to_npc mode=walk, or center_on_cell.")
+
+
+async def far_exterior_refusal(native, target):
+    """Why a teleport onto `target` (a Ref.get reply) is refused, or None. A reference in an exterior of another
+    worldspace whose cell is not loaded has no ground yet: the player drops and dies, and Skyrim then reloads the
+    last save. Interiors are fine (their floors load with the cell) and so is anything in the loaded world."""
+    cell = target.get("cell") or {}
+    if cell.get("interior") or target.get("sameSpace") is not False or target.get("loaded"):
+        return None
+    return {"ok": False, "arrived": False, "reason": "far-exterior-target", "refID": target.get("refID"),
+            "cell": cell, "worldspace": target.get("worldspace"),
+            "hint": ("refused: this reference is in an exterior that is not loaded (another worldspace or far away), "
+                     "where a teleport can drop the player through the ground and make Skyrim reload the save. "
+                     "Go through a door (go_to_location name=...), walk (travel_to_npc mode=walk, nav_goto) or "
+                     "center_on_cell a nearby interior; pass allow_unloaded=true to teleport anyway.")}
 
 
 async def actor_readiness(native, ref_id, timeout_s, max_distance=None, allow_scene=False):

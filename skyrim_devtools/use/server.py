@@ -16,7 +16,7 @@ import time
 
 from mcp.server.fastmcp import FastMCP, Image
 
-from . import capture, combat, flows, lecture, modtest, ostim, perception, player_mode, playtest, profile_tools, saves, spellcast, vanilla
+from . import capture, combat, flows, lecture, modtest, ostim, perception, places, player_mode, playtest, profile_tools, saves, spellcast, vanilla
 from .alerts import AlertBoard
 from .focus import focus_game
 from .manager import STUCK_CODE, GameError, GameManager, input_ready, plugin_report
@@ -784,20 +784,28 @@ def build_server(manager, recorder=None, board=None):
         result.update(await flows.wait_for_arrival(manager, destination, cell, timeout_s))
         return dumps(compact_travel_output(result, verbose))
 
-    async def travel_to_target(target, tolerance, timeout_s):
+    async def travel_to_target(target, tolerance, timeout_s, allow_unloaded=False):
         if not target.get("cell") or not target.get("pos"):
             raise GameError("the reference has no destination cell or position")
+        if not allow_unloaded and (refusal := await flows.far_exterior_refusal(native, target)):
+            return refusal
+        epoch = (await manager.call("Events.snapshot")).get("loadEpoch")
         result = await manager.call("Player.teleport", retry_on_disconnect=False, refID=target["refID"])
         result.update(await flows.wait_for_arrival(manager, target["cell"], None, timeout_s,
-                                                   target["pos"], max(1, min(1000, tolerance))))
+                                                   target["pos"], max(1, min(1000, tolerance)), epoch=epoch))
         return result
 
     @mcp.tool()
-    async def travel_to_ref(ref_id: str, tolerance: float = 128, timeout_s: float = 60) -> str:
+    async def travel_to_ref(ref_id: str, tolerance: float = 128, timeout_s: float = 60,
+                            allow_unloaded: bool = False) -> str:
         """Teleport to a hex reference ID and wait for its cell and position (tolerance in game units).
-        Reports the destination and last player reading on timeout."""
+        Reports the destination and last player reading on timeout. Refuses (reason far-exterior-target) a
+        reference in an exterior that is not loaded, because a teleport there can drop the player through the
+        ground, kill them and make Skyrim reload the last save; use go_to_location / a door, walk, or
+        allow_unloaded=true. If a save load happens during the trip the reply says so (reason save-reloaded,
+        loadEpochBefore/After) instead of looking like a slow arrival."""
         target = await native("Ref.get", refID=ref_id)
-        return dumps(await travel_to_target({**target, "refID": ref_id}, tolerance, timeout_s))
+        return dumps(await travel_to_target({**target, "refID": ref_id}, tolerance, timeout_s, allow_unloaded))
 
     @mcp.tool()
     async def travel_to_npc(npc: str, timeout_s: float = 60, mode: str = "walk", offset: float = 200,
@@ -1636,6 +1644,7 @@ def build_server(manager, recorder=None, board=None):
     combat.register(mcp, native, manager)
     spellcast.register(mcp, native, manager)
     lecture.register(mcp, native, manager, player)
+    places.register(mcp, native, manager)
     perception.register(mcp, native, manager)
     saves.register(mcp, manager, native)
     profile_tools.register(mcp, native, manager)
