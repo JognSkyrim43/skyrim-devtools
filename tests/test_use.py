@@ -672,7 +672,7 @@ class UseTests(unittest.TestCase):
             result = json.loads(await h.text("dialogue_select", text="rumors", wait=True, skip=True))
             self.assertEqual(result["dialogue"]["lines"], [{"seq": 8, "text": "Dragons."}])
             self.assertEqual(order, ["Dialogue.state", "Dialogue.select", "Dialogue.state", "Dialogue.state", "Dialogue.state",
-                                     "Dialogue.waitIdle"])
+                                     "Dialogue.waitIdle", "Dialogue.state"])  # the last one: menuLeftOpen check (batch 7)
             h.manager.call = call
             await h.text("game_stop")
         run(scenario())

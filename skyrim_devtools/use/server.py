@@ -16,7 +16,7 @@ import time
 
 from mcp.server.fastmcp import FastMCP, Image
 
-from . import capture, combat, flows, lecture, modtest, ostim, perception, places, player_mode, playtest, profile_tools, saves, spellcast, vanilla
+from . import admission, capture, combat, flows, lecture, modtest, ostim, perception, places, player_mode, playtest, profile_tools, saves, spellcast, vanilla, winshot
 from .alerts import AlertBoard
 from .focus import focus_game
 from .manager import STUCK_CODE, GameError, GameManager, input_ready, plugin_report
@@ -97,6 +97,25 @@ def pick_next_topic(shown, picked):
     fresh = [t for t in shown if not FAREWELL.match(str(t.get("text") or ""))
              and str(t.get("text") or "").casefold().strip() not in taken]
     return next((t for t in fresh if t.get("neverSaid")), fresh[0] if fresh else None)
+
+
+def topic_mismatch(shown, index, expect_text):
+    """None when the topic at `index` of `shown` holds `expect_text` (case-insensitive); else a refusal dict with the
+    current topics. Pure, for tests."""
+    wanted = str(expect_text).casefold().strip()
+    at = next((t for t in shown if t.get("index") == index), None)
+    if at is None and 0 <= index < len(shown):
+        at = shown[index]
+    if at is not None and wanted in str(at.get("text") or "").casefold():
+        return None
+    topics = [{"index": t.get("index", i), "text": t.get("text")} for i, t in enumerate(shown)]
+    moved = next((t["index"] for t in topics if wanted in str(t["text"] or "").casefold()), None)
+    return {"ok": False, "called": False, "reason": "topic-mismatch", "expected": expect_text, "index": index,
+            "topicAtIndex": at.get("text") if at else None, "topics": topics,
+            **({"movedTo": moved} if moved is not None else {}),
+            "hint": "nothing was clicked: the topic list changed. " + (
+                f"the expected topic is now index {moved}" if moved is not None else
+                "the expected topic is not shown; dialogue_state shows the list")}
 
 
 def dumps(value):
@@ -1365,6 +1384,24 @@ def build_server(manager, recorder=None, board=None):
                                            relocate_actor, dismiss_tutorial)
     quest_check = flows.register(mcp, native, manager, dismiss_popup_sweep)
 
+    async def close_dialogue_menu():
+        """Close the conversation like the player's exit button; True when the menu is gone afterwards."""
+        with contextlib.suppress(GameError, TimeoutError):
+            await native("Dialogue.close")
+        with contextlib.suppress(GameError, TimeoutError):
+            state = await native("Dialogue.state")
+            return not state.get("open") and state.get("phase") != "topics"
+        return None
+
+    async def note_menu_left_open(out):
+        """Add menuLeftOpen + a warning to `out` when a dialogue menu is still open (it blocks booked story starts)."""
+        with contextlib.suppress(GameError, TimeoutError):
+            state = await native("Dialogue.state")
+            if state.get("open") or state.get("phase") in ("topics", "submenu"):
+                out["menuLeftOpen"] = True
+                out["warning"] = ("the dialogue menu is still open: a booked [VN] start waits until it closes "
+                                  "(minutes of nothing). Call dialogue_close, or pass close=true.")
+
     @mcp.tool()
     async def dialogue_state() -> str:
         """Current conversation (Dialogue.state): phase (closed, npc-speaking, speaking, advancing, topics,
@@ -1426,8 +1463,16 @@ def build_server(manager, recorder=None, board=None):
                               skip: bool = False, timeout_ms: int | None = None,
                               wait_for_story: str | None = None, story_version: str | None = None,
                               story_timeout_s: float = 30, wait_for_topic_end: bool = False,
-                              after_quest: dict | None = None) -> str:
-        """Choose a topic by 0-based index or text. wait=true collects the reply, skip=true skips captured
+                              after_quest: dict | None = None, expect_text: str | None = None,
+                              close: bool | None = None) -> str:
+        """Choose a topic by 0-based index or text. Topic indices change between calls (the list reorders as
+        topics are said), so pass expect_text (case-insensitive substring of the topic you mean) with an index:
+        when the topic at that index does not match, nothing is clicked and the reply is ok=false,
+        reason=topic-mismatch with the current topics (index, text) to choose from. text= picks by text
+        (substring) and needs no check. close=true closes the dialogue menu after the pick (after the reply
+        was collected, and BEFORE waiting for wait_for_story, which only starts once the menu is closed);
+        default: true with wait_for_story, else false, and a menu left open is reported as `menuLeftOpen` with
+        a warning. wait=true collects the reply, skip=true skips captured
         audio. wait_for_topic_end=true waits for the engine to finish this topic, including silent INFOs.
         after_quest={quest, stage?, min_stage?, status?, objectives?} implies a TopicEnd wait and then checks
         the expected quest change. wait_for_story marks the OStim log before clicking and waits for its scene.
@@ -1442,6 +1487,13 @@ def build_server(manager, recorder=None, board=None):
             raise GameError("the DLL does not provide the dialogueTopicEnd event")
         if wait_for_topic_end and timeout_ms is not None and not 100 <= timeout_ms <= 120000:
             raise GameError("timeout_ms must be in 100?120000")
+        if close is None:
+            close = bool(wait_for_story)
+        if expect_text and index is not None:
+            shown = (await native("Dialogue.state", retry_on_disconnect=False)).get("topics") or []
+            mismatch = topic_mismatch(shown, index, expect_text)
+            if mismatch:
+                return dumps(mismatch)
         cursor = json.loads(await ostim_wait("mark"))["cursor"] if wait_for_story else None
         event_cursor = manager.event_total
         before_cursor = None
@@ -1465,15 +1517,25 @@ def build_server(manager, recorder=None, board=None):
                       "speaker": speaker, "topicId": result.get("topicId"), "infoId": result.get("infoId"),
                       "ostimCursor": cursor}
             result["topicTicket"] = ticket
+        # a story start waits for the dialogue menu to close: collect the reply, close, then wait for the story
+        story_after_close = bool(close and cursor)
         if wait_for_topic_end:
-            result["dialogue"] = (await wait_topic(ticket, timeout_ms, skip, after_quest, wait_for_story,
+            result["dialogue"] = (await wait_topic(ticket, timeout_ms, skip, after_quest,
+                                                    None if story_after_close else wait_for_story,
                                                     story_version, story_timeout_s) if ticket else
                                   {"ok": False, "reason": "selected-topic-has-no-engine-identity"})
-        elif cursor:
+        elif cursor and not story_after_close:
             result["ostim"] = json.loads(await ostim_wait("start", story=wait_for_story, version=story_version,
                                                          since=cursor, timeout_s=story_timeout_s))
-        elif wait:
+        elif wait or story_after_close:
             result["dialogue"] = await flows.reply_after_select(native, result, skip, timeout_ms)
+        if close:
+            result["closed"] = await close_dialogue_menu()
+        else:
+            await note_menu_left_open(result)
+        if story_after_close:
+            result["ostim"] = json.loads(await ostim_wait("start", story=wait_for_story, version=story_version,
+                                                         since=cursor, timeout_s=story_timeout_s))
         return dumps(result)
 
     @mcp.tool()
@@ -1500,7 +1562,8 @@ def build_server(manager, recorder=None, board=None):
     @mcp.tool()
     async def dialogue_advance_until(until: str = "choice", skip: bool = True, timeout_s: float = 60,
                                      max_rounds: int = 80, since: int | None = None, until_topic: str | None = None,
-                                     max_picks: int = 6, exclude_topics: list[str] | None = None) -> str:
+                                     max_picks: int = 6, exclude_topics: list[str] | None = None,
+                                     close: bool | None = None) -> str:
         """Let a conversation chain run and collect every spoken line (subtitle) until it needs an answer or
         ends, in one call. It stops when topics are selectable (stopped=choice, topics with 0-based index for
         dialogue_select) or when the conversation closes (stopped=end). until=end is the same (a pick is the only
@@ -1515,7 +1578,10 @@ def build_server(manager, recorder=None, board=None):
         picks the same topic twice (repeatable topics such as "What is this place?" come back every round), prefers
         topics never said before, and skips `exclude_topics` (texts). When no new topic is left it stops with
         stopped=no-new-topic, the topics and the picked list (`picks`). It stops at the matching topic (`matched`
-        = its 0-based index)."""
+        = its 0-based index). close=true closes the dialogue menu when the call stops with the menu open
+        (stopped=choice without a matched topic, no-new-topic, submenu, timeout) so a booked story can start;
+        default true for until=end, false for until=choice. It never closes on a matched topic (you pick it
+        next). A menu left open is reported as menuLeftOpen + warning."""
         if until not in ("choice", "end"):
             raise GameError("until is choice or end")
         if not 1 <= timeout_s <= 300 or not 1 <= max_rounds <= 500 or not 1 <= max_picks <= 12:
@@ -1605,6 +1671,16 @@ def build_server(manager, recorder=None, board=None):
             out["hint"] = "dialogue_select index=N picks one; dialogue_advance_until continues after"
         if stopped == "timeout":
             out["hint"] = "no topics and no close within timeout_s: dialogue_state shows where it waits"
+        if stopped != "end":
+            if (until == "end") if close is None else close:
+                if matched is None:
+                    out["closed"] = await close_dialogue_menu()
+                    out.pop("hint", None)
+                    if out["closed"]:
+                        out["note"] = (out.get("note", "") + " dialogue menu closed (close=true); topics above are the "
+                                       "last list shown").strip()
+            if "closed" not in out:
+                await note_menu_left_open(out)
         return dumps(out)
 
     @mcp.tool()
@@ -1723,26 +1799,57 @@ def build_server(manager, recorder=None, board=None):
                                              if event["type"] == "menuOpenClose"), None)
         return dumps(result)
 
-    @mcp.tool()
-    async def screenshot(max_width: int | None = None, format: str | None = None, quality: int | None = None,
-                         include_ui: bool | None = None, overlay_text: bool = True) -> list:
-        """Capture the game's own rendered frame as an image (Screen.capture); works headless. max_width
-        (default 1024, never upscales), format png or jpeg, quality 1-100 for jpeg, include_ui false hides
-        menus and the HUD for the shot. The frame does not show web overlays (OStim VN's dialogue panel), so
-        with overlay_text=true the reply also carries `vnOverlay`: the panel's speaker, line and choices as text."""
+    async def take_screenshot(max_width, format, quality, include_ui, overlay_text, window):
+        overlay = await perception.vn_overlay_text(manager) if (overlay_text or window is None) else None
+        panel_open = bool(overlay and overlay.get("open"))
+        use_window = panel_open if window is None else window
+        fallback = None
+        if use_window and include_ui is not False:
+            from .spellcast import ensure_foreground
+            fg = await ensure_foreground(manager, focus=True)
+            data, why = await winshot.capture_window(max_width or 1024) if (fg["foreground"] or fg["headless"]) else (None, "window-not-foreground")
+            if data:
+                meta = {"source": "window", "format": "png"}
+                if overlay is not None:
+                    meta["vnOverlay"] = overlay
+                if panel_open:
+                    meta["note"] = "window capture: the VN panel is drawn in the image (vnOverlay has its text too)"
+                board.observe_screenshot(meta)
+                return [Image(data=data, format="png"), dumps(meta)]
+            fallback = why
         result = await native("Screen.capture", maxWidth=max_width, format=format, quality=quality, includeUI=include_ui)
         parts = image_parts(result)
         if parts is None:
             return [dumps(result)]
         meta = {k: v for k, v in result.items() if k not in {"data", "image", "base64", "png", "jpeg"}}
-        if overlay_text:
-            overlay = await perception.vn_overlay_text(manager)
-            if overlay is not None:
-                meta["vnOverlay"] = overlay
-                if overlay.get("open"):
-                    meta["note"] = "the image does not show the OStim VN panel; vnOverlay is its text (speaker, line, choices)"
+        if overlay_text and overlay is not None:
+            meta["vnOverlay"] = overlay
+            if overlay.get("open"):
+                meta["note"] = "the image does not show the OStim VN panel; vnOverlay is its text (speaker, line, choices)"
+                if fallback:
+                    meta["note"] += f" (window capture failed: {fallback}; game_focus, then vn_screenshot)"
         board.observe_screenshot(meta)
         return [Image(data=parts[0], format=parts[1]), dumps(meta)]
+
+    @mcp.tool()
+    async def screenshot(max_width: int | None = None, format: str | None = None, quality: int | None = None,
+                         include_ui: bool | None = None, overlay_text: bool = True,
+                         window: bool | None = None) -> list:
+        """Capture the game's rendered frame as an image (Screen.capture); works headless. max_width
+        (default 1024, never upscales), format png or jpeg, quality 1-100 for jpeg, include_ui false hides
+        menus and the HUD for the shot. The plugin's frame does not contain web overlays (OStim VN's dialogue
+        panel), so while the VN panel is open the shot is taken from the game WINDOW instead (window=None is
+        auto; window=true always, window=false never) and shows the panel, the portraits and the HUD toasts;
+        that needs the window visible and in front (it is focused first; a minimised or hidden window falls back
+        to the plugin frame with a note). With overlay_text=true the reply also carries `vnOverlay`: the
+        panel's speaker, line and choices as text. pc.py --out-dir DIR saves the image in DIR as always."""
+        return await take_screenshot(max_width, format, quality, include_ui, overlay_text, window)
+
+    @mcp.tool()
+    async def vn_screenshot(max_width: int | None = None) -> list:
+        """Screenshot of the game window as shown on screen, the OStim VN panel and portraits included
+        (same as screenshot window=true). Needs the window visible and in front (focused first)."""
+        return await take_screenshot(max_width, None, None, None, True, True)
 
     @mcp.tool()
     async def agent_alerts(history: bool = False, limit: int = 20, dismiss: str | None = None,
@@ -1830,8 +1937,9 @@ def build_server(manager, recorder=None, board=None):
 
     capture.register(mcp, manager, recorder)
     combat.register(mcp, native, manager)
-    spellcast.register(mcp, native, manager)
+    cast_spell_tool = spellcast.register(mcp, native, manager)
     lecture.register(mcp, native, manager, player)
+    admission.register(mcp, native, manager, player, cast_spell_tool)
     places.register(mcp, native, manager)
     perception.register(mcp, native, manager)
     saves.register(mcp, manager, native)

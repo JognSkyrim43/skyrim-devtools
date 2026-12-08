@@ -28,6 +28,9 @@ DEFAULT_RELEASE = "excellent"
 
 
 DEBATE_SCENE = "debate|argu|bicker|quarrel"
+# The lecture's own scene (Tolfdir teaching) is the step attend_lecture performs, never something to wait for: it
+# runs until the player casts the ward, so waiting for "any" scene used to burn the whole wait and then fail.
+LECTURE_SCENE = "lectur|lesson|class|teach|ward"
 
 
 def blocking_scene(infos, pattern):
@@ -65,9 +68,13 @@ async def wait_for_scene_end(native, manager, tolfdir, pattern, max_s, poll_s=3.
     seen = []
     while True:
         infos = await scene_infos(native, tolfdir)
-        hit = blocking_scene(infos, pattern)
+        lecture_now = blocking_scene(infos, LECTURE_SCENE)
+        # never wait on the lecture scene itself; once it runs, the lecture step is up and nothing else gates it
+        others = [i for i in infos if i is not lecture_now and not re.search(LECTURE_SCENE, str(i.get("editorID") or ""), re.IGNORECASE)]
+        hit = None if lecture_now is not None else blocking_scene(others, pattern)
         if hit is None:
             return {"waitedS": round(time.monotonic() - began, 1), "scenes": seen, "ended": True,
+                    "lectureScene": lecture_now.get("editorID") if lecture_now else None,
                     "otherScenes": [i.get("editorID") for i in infos]}
         name = hit.get("editorID") or hit.get("formID")
         if name not in seen:
@@ -226,7 +233,7 @@ def register(mcp, native, manager, mode):
     @mcp.tool()
     async def attend_lecture(spell: str = "Lesser Ward", timeout_s: float = 120, topics: list[str] | None = None,
                              stand_at: str = LECTURE_SPOT, face: str = TOLFDIR, hold_s: float = 40,
-                             wait_scene: str = DEBATE_SCENE, scene_wait_s: float = 900) -> str:
+                             wait_scene: str = DEBATE_SCENE, scene_wait_s: float = 45) -> str:
         """The vanilla College lecture of MG01 (First Lessons) in one call, bounded by timeout_s (default 120,
         10-300): takes the dialogue topics it needs (`topics` in order, else the "I don't know any Ward spells"
         topic that gives the Lesser Ward, else the first topic), opens Tolfdir's conversation itself when the
@@ -235,14 +242,16 @@ def register(mcp, native, manager, mode):
         magicka, then casts right after "cast the ward spell" and holds until "Excellent" or MG01 stage 200.
         Start it in the Hall of the Elements (go_to_location "Hall of the Elements"). Vanilla runs a debate scene
         first that holds Tolfdir and the students for minutes and makes the lecture fail: before anything else it
-        waits for a running scene whose editor ID matches `wait_scene` (a regex, default debate|argu|bicker|quarrel;
-        "any" waits for any scene; "" skips the wait), for up to scene_wait_s (0-1800, default 900) that is NOT
-        counted in timeout_s; the reply's `sceneWait` lists the scenes seen and how long it waited, and a debate
-        still running after scene_wait_s fails with reason scene-still-running. Apart from that wait it never waits past
+        waits only for a scene that really holds Tolfdir or the students and is NOT the lecture itself (editor ID
+        matching `wait_scene`, a regex, default debate|argu|bicker|quarrel; "any" = any scene except the lecture
+        scene, which runs until the cast and is never waited for; "" skips the wait). The wait ends at once when no
+        such scene runs or when Tolfdir's lecture scene is already up, lasts at most scene_wait_s (0-600, default
+        45; NOT counted in timeout_s) and is not an error when it runs out: the reply's `sceneWait` lists the
+        scenes seen, how long it waited and `ended`, and the cast cue wait goes on. Apart from that wait it never waits past
         timeout_s: on failure the reply has `stuckAt` (the step), what it did (`steps`) and a hint. Reply as
         cast_when_subtitle plus the MG01 stage before and after and the topics taken (`conversation`)."""
-        if not 10 <= timeout_s <= 300 or not 0 <= scene_wait_s <= 1800:
-            raise GameError("timeout_s is 10-300 and scene_wait_s 0-1800")
+        if not 10 <= timeout_s <= 300 or not 0 <= scene_wait_s <= 600:
+            raise GameError("timeout_s is 10-300 and scene_wait_s 0-600")
         async with mode.action:
             began = time.monotonic()
             deadline = began + timeout_s
@@ -277,9 +286,8 @@ def register(mcp, native, manager, mode):
                 if scene_wait["scenes"]:
                     steps.append(f"waited {scene_wait['waitedS']} s for scene {', '.join(map(str, scene_wait['scenes']))}")
                 if not scene_wait["ended"]:
-                    return fail("scene-still-running", (
-                        f"a scene ({', '.join(map(str, scene_wait['scenes']))}) still held Tolfdir after {scene_wait_s:.0f} s. "
-                        "Wait longer (scene_wait_s), pass wait_scene=\"\" to try anyway, or advance MG01 with vanilla_advance."))
+                    steps.append(f"scene {', '.join(map(str, scene_wait['scenes']))} still running after "
+                                 f"{scene_wait_s:.0f} s: carrying on, the cue wait decides")
                 deadline = time.monotonic() + timeout_s  # the scene wait is not part of the bounded lecture
             opening = []
             progress["step"] = "conversation"

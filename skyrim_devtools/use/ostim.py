@@ -314,10 +314,46 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
         return await vn_command("vn-state", timeout_s, wait_s=wait_s)
 
     @mcp.tool()
-    async def vn_next(timeout_s: float = 5) -> str:
-        """Advance one displayed OStim VN story line within the current beat and return state.
-        On a paginated final line, reveal its final page so choices can appear. Requires the same setup as vn_state."""
-        return await vn_command("vn-next", timeout_s)
+    async def vn_next(timeout_s: float = 5, wait_s: float = 8) -> str:
+        """Advance one displayed OStim VN story line and return state. Uses vn_advance's mechanism (the plugin's
+        panel Next button, VN.overlay forward, which also pages and waits while Next is disabled while a scene
+        moves) instead of the console command that could repeat 26 times in one beat without advancing; the
+        console command is only the fallback for a plugin without VN.overlay. To read a whole stretch use
+        vn_advance (one call, collects lines); vn_next is for single steps. Reply: ok, `advanced`
+        (the line changed), the overlay (speaker, line, choices with 1-based index) and the vn_state."""
+        from .player_mode import overlay_call
+        if not manager.has_method("VN.overlay"):
+            return await vn_command("vn-next", timeout_s)
+        before = await overlay_call(native, wait_s, action="read")
+        if not before.get("open"):
+            return json.dumps({"ok": False, "reason": before.get("reason") or "panel-not-open", "hint": before.get("hint")})
+        was = (before.get("speaker") or "", before.get("line") or "")
+        options = [c.get("text") if isinstance(c, dict) else c for c in before.get("choices") or []]
+        began = time.monotonic()
+        pressed = await native("VN.overlay", action="forward", retry_on_disconnect=False)
+        while not pressed.get("ok") and time.monotonic() - began < max(timeout_s, 1):
+            if pressed.get("reason") == "game-menu-open":
+                break
+            await asyncio.sleep(0.4)  # Next is disabled while the scene moves or a beat loads
+            pressed = await native("VN.overlay", action="forward", retry_on_disconnect=False)
+        await asyncio.sleep(0.25)
+        after = await overlay_call(native, 1.5, action="read")
+        now = (after.get("speaker") or "", after.get("line") or "")
+        out = {"ok": bool(pressed.get("ok")), "advanced": now != was or not after.get("open"),
+               "panelOpen": bool(after.get("open")), "speaker": after.get("speaker"), "line": after.get("line"),
+               "choices": [{"index": i + 1, "text": c} for i, c in enumerate(
+                   c.get("text") if isinstance(c, dict) else c for c in after.get("choices") or [])],
+               "end": bool(after.get("end"))}
+        if not pressed.get("ok"):
+            out["reason"] = pressed.get("reason")
+            out["hint"] = "Next stayed unavailable (a choice is showing, a scene is moving, or a menu covers the panel): vn_advance handles all of these"
+        if out["choices"]:
+            out["hint"] = "choices are showing: vn_pick index=N; vn_advance continues after"
+        with suppress(Exception):
+            state = json.loads(await vn_command("vn-state", 3, wait_s=0))
+            if state.get("ok"):
+                out["state"] = state.get("state")
+        return json.dumps(out)
 
     @mcp.tool()
     async def vn_choose(index: int, timeout_s: float = 5) -> str:

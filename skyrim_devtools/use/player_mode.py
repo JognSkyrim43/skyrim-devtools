@@ -456,9 +456,28 @@ def register(mcp, native, manager, mode, sleep_at_bed):
         return output({"enabled": mode.enabled, "transcript": str(mode.transcript)})
 
     @mcp.tool()
-    async def journal_read() -> str:
-        """Read active journal entries, descriptions, visible objectives, and tracked map and compass markers."""
-        return output(await native("Journal.read"))
+    async def journal_read(settle_ms: int = 0, wait_change: bool = False, max_wait_ms: int = 6000) -> str:
+        """Read active journal entries, descriptions, visible objectives, and tracked map and compass markers.
+        Right after a booking topic the journal still shows the OLD ask for about 2 s: settle_ms waits that long
+        before reading (0-10000); wait_change=true reads once, then re-reads every 0.4 s until the journal
+        differs from that first read or max_wait_ms (default 6000) runs out. The reply then carries `changed`
+        and `waitedMs` next to the journal."""
+        if not 0 <= settle_ms <= 10000 or not 0 <= max_wait_ms <= 30000:
+            raise GameError("settle_ms is 0-10000, max_wait_ms 0-30000")
+        if settle_ms:
+            await asyncio.sleep(settle_ms / 1000)
+        first = await native("Journal.read")
+        if not wait_change:
+            return output({**first, "settledMs": settle_ms} if settle_ms and isinstance(first, dict) else first)
+        began = time.monotonic()
+        current = first
+        while current == first and (time.monotonic() - began) * 1000 < max_wait_ms:
+            await asyncio.sleep(0.4)
+            current = await native("Journal.read")
+        extra = {"changed": current != first, "waitedMs": round((time.monotonic() - began) * 1000)}
+        if settle_ms:
+            extra["settledMs"] = settle_ms
+        return output({**current, **extra} if isinstance(current, dict) else current)
 
     @mcp.tool()
     async def walk_to_quest_marker(quest: str = "", timeout_s: float = 120) -> str:
