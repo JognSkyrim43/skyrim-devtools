@@ -18,8 +18,14 @@ NUMBER_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, 
                 "ten": 10, "eleven": 11, "twelve": 12, "noon": 12, "midnight": 0, "dawn": 6, "dusk": 18}
 HOUR = r"(\d{1,2}(?::\d{2})?|" + "|".join(NUMBER_WORDS) + r")\s*(a\.?m\.?|p\.?m\.?|tonight|in the morning|in the evening)?"
 WINDOW = re.compile(r"\b(before|after|until|at|from|by)\s+" + HOUR, re.IGNORECASE)
-PLACE = re.compile(r"\b(?:go to|head to|enter|visit|meet \w+ (?:at|in)|at|in)\s+the\s+([A-Z][\w' -]*?)"
-                   r"(?=\s+(?:for|before|after|until|at|by|to)\b|[.,;(]|$)")
+_NAME = r"[A-Z][\w'’-]*"
+# a capitalised name, with lower-case joiners inside it ("Hall of the Elements"); a possessive keeps its noun
+# ("Mirabelle's quarters"); the match stops at the first lower-case word that is not a joiner ("to meet", "for dice")
+PLACE = re.compile(
+    r"(?i:\b(?:go|head|walk|come|return|get|travel|climb|descend)?\s*(?:(?:down|up|back|over|out|inside)\s+)?"
+    r"(?:to|into|inside|enter|visit|at|in|near|outside))\s+(?i:the\s+)?"
+    r"(" + _NAME + r"['’]s\s+[a-z]+|" + _NAME + r"(?:(?:\s+(?:of|the|and))+\s+" + _NAME + r"|\s+" + _NAME + r")*)")
+PERSON_VERBS = ("meet", "ask", "talk", "tell", "see", "find", "speak", "report", "listen", "reply", "say")
 LOG_TAIL_BYTES = 200_000
 
 
@@ -70,6 +76,23 @@ def in_window(window, hour):
     return None   # "before 5 a.m." alone is a deadline, not a window: no start hour to test against
 
 
+def parse_place(text):
+    """The place an objective text names ("Go down to the Midden to meet J'zargo" -> "Midden", "Meet Nirya in the
+    Arcanaeum after 8 p.m." -> "Arcanaeum", "Ask Phinis about the recipe in Countenance" -> "Countenance"), or None
+    when it names none ("Talk to Colette"). Pure, for tests."""
+    clean = VN_TAG.sub("", text or "").strip()
+    for found in PLACE.finditer(clean):
+        name = found.group(1).strip()
+        # a person is not a place: "to J'zargo" / "meet Nirya at" would otherwise match; only keep a name that is
+        # reached by a place preposition and is not directly an object of "meet|ask|talk|tell|see"
+        before = clean[:found.start(1)].split()
+        words = [w.casefold() for w in before[-3:]]
+        if words and (words[-1] in PERSON_VERBS or "to" in words[-1:] and any(w in PERSON_VERBS for w in words[:-1])):
+            continue
+        return name
+    return None
+
+
 def vn_objectives(journal, hour=None):
     """Active [VN] objectives of a Journal.read reply: quest, text, place (the marker's cell/name, else a place the text
     names) and hour window with whether now is inside it. Pure, for tests."""
@@ -79,16 +102,19 @@ def vn_objectives(journal, hour=None):
             text = str(objective.get("text") or "")
             if objective.get("state") not in (None, "displayed") or not VN_TAG.search(text):
                 continue
-            place = None
-            for marker in objective.get("markers") or []:
-                target = (marker or {}).get("map") or (marker or {}).get("compass") or {}
-                place = target.get("cell") or target.get("name")
-                if place:
-                    break
-            if not place and (named := PLACE.search(VN_TAG.sub("", text).strip())):
-                place = named.group(1).strip()
+            # the text's own place wins: a marker often sits on the NPC (round J: "Hall of the Elements" for a meeting
+            # in the Arcanaeum); it is the fallback, and placeSource says which one it was
+            place = parse_place(text)
+            source = "text" if place else None
+            if not place:
+                for marker in objective.get("markers") or []:
+                    target = (marker or {}).get("map") or (marker or {}).get("compass") or {}
+                    place = target.get("cell") or target.get("name")
+                    if place:
+                        source = "marker"
+                        break
             window = hour_window(text)
-            out.append({"quest": quest.get("title") or "", "text": text, "place": place, "hours": window,
+            out.append({"quest": quest.get("title") or "", "text": text, "place": place, "placeSource": source, "hours": window,
                         "inWindow": in_window(window, hour)})
     return out
 

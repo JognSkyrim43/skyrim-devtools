@@ -6,6 +6,7 @@ from contextlib import suppress
 import json
 import math
 import os
+import re
 import time
 
 from . import flows
@@ -325,6 +326,18 @@ def marker_ref(target):
     return (target or {}).get("tracking") or (target or {}).get("target")
 
 
+def pick_marker_target(targets, quest=""):
+    """The target walk_to_marker follows: a named quest's tracked target first; with no name the tracked [VN] story
+    objective (round J: the first tracked marker was Farkas's, not the story's), else the first tracked, else the first
+    target. Returns (chosen, others): the other tracked targets, so the caller can name what it did not follow. Pure."""
+    targets = list(targets or [])
+    tracked = [t for t in targets if t.get("tracked")] or targets
+    story = [t for t in tracked if re.search(r"\[\s*vn\s*\]", str(t.get("text") or ""), re.IGNORECASE)]
+    chosen = (story or tracked or [None])[0] if not quest else (tracked or [None])[0]
+    others = [{"quest": t.get("quest"), "text": t.get("text")} for t in tracked if t is not chosen]
+    return chosen, others
+
+
 async def walk_to_marker(native, manager, quest, timeout_s):
     """flows.walk_to_goal for the tracked quest marker, with the checks that keep a walk from going through a
     cliff: other-cell targets go through doors, unreachable targets are refused, a fall is undone."""
@@ -337,8 +350,7 @@ async def walk_to_marker(native, manager, quest, timeout_s):
             targets = (await native("Quest.targets", quest=quest or None, limit=20)).get("targets", [])
         except GameError:
             targets = []
-        tracked = [t for t in targets if t.get("tracked")] or targets
-        chosen = tracked[0] if tracked else None
+        chosen, others = pick_marker_target(targets, quest)
         ref = marker_ref(chosen)
         if not ref or ref.get("sameSpace") is not False:
             break
@@ -383,7 +395,9 @@ async def walk_to_marker(native, manager, quest, timeout_s):
 
     watcher = asyncio.create_task(watch_fall())
     try:
-        result = await flows.walk_to_goal(native, manager, {"questTarget": quest, "trackedOnly": True},
+        # the quest actually chosen, never "" (which would take whichever quest is tracked first)
+        result = await flows.walk_to_goal(native, manager, {"questTarget": (chosen or {}).get("quest") or quest,
+                                                            "trackedOnly": True},
                                           max(1, timeout_s - (time.monotonic() - started)), route=None)
     finally:
         watcher.cancel()
@@ -398,6 +412,10 @@ async def walk_to_marker(native, manager, quest, timeout_s):
                            "or road (nav_nearby kind=door, travel_to_ref), not this tool")
     if hops:
         result["hops"] = hops
+    if chosen:
+        result["followed"] = {"quest": chosen.get("quest"), "text": chosen.get("text")}
+        if others:
+            result["otherTracked"] = others
     return result
 
 

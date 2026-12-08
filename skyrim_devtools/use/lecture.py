@@ -137,15 +137,22 @@ async def wait_for_lecture(native, tolfdir, max_s, poll_s=2.0):
 
 
 WARD_STEP_FORMS = ("0009152B", "000E0C65")   # MG01WardScene (cast now), MG01WardGetInPlace
-WARD_STAGE = 50                              # MG01 stage of the ward step (round H/I: the cue and the scene at stage 50)
+WARD_CUES = ("would you mind helping", "demonstration", "cast the ward")   # Tolfdir's lines at the ward step
+# MG01 sits at stage 50 for the WHOLE lecture (round J: "reached via stage 50" at 0.0 s), so the stage is never evidence.
 
 
-def at_ward_step(infos, stage):
-    """True when the class is past the debate: the ward scene (or its get-in-place scene) holds someone, or MG01 is at
-    the ward stage (50 up to, not including, the finished 200). Pure, for tests."""
-    if any(scene_form(i) in WARD_STEP_FORMS and i.get("playing") is not False for i in infos or []):
+def is_ward_cue(text):
+    """True for a subtitle that is Tolfdir's ward-step line. Pure, for tests."""
+    low = str(text or "").casefold()
+    return any(cue in low for cue in WARD_CUES)
+
+
+def at_ward_step(infos, stage=None, cue_seen=False):
+    """True when the class is at the ward step: the ward scene (or its get-in-place scene) holds someone, or his ward
+    line was said. The MG01 stage is NOT evidence (stage 50 holds through the whole lecture). Pure, for tests."""
+    if cue_seen:
         return True
-    return stage is not None and WARD_STAGE <= stage < 200
+    return any(scene_form(i) in WARD_STEP_FORMS and i.get("playing") is not False for i in infos or [])
 
 
 async def wait_for_ward_step(native, tolfdir, max_s, poll_s=2.0, tick=None, tick_every=20.0):
@@ -154,11 +161,21 @@ async def wait_for_ward_step(native, tolfdir, max_s, poll_s=2.0, tick=None, tick
     {reached, waitedS, stage, via}; reached False when max_s ran out."""
     began = time.monotonic()
     next_tick = began + tick_every
+    seq = None
+    with suppress(GameError):
+        seq = (await native("UI.hudHistory", mark=True))["cursor"]
+    cue_seen = False
     while True:
         infos = await scene_infos(native, tolfdir)
         stage = await quest_stage(native, "MG01")
-        if at_ward_step(infos, stage):
-            via = "ward-scene" if any(scene_form(i) in WARD_STEP_FORMS for i in infos) else f"stage {stage}"
+        if seq is not None:
+            with suppress(GameError):
+                hud = await native("UI.hudHistory", since=seq, limit=64)
+                seq = hud.get("cursor", seq)
+                cue_seen = cue_seen or any(e.get("type") == "subtitle" and is_ward_cue(e.get("text"))
+                                           for e in hud.get("entries", []))
+        if at_ward_step(infos, stage, cue_seen):
+            via = "ward-scene" if any(scene_form(i) in WARD_STEP_FORMS for i in infos) else "ward-line"
             return {"reached": True, "waitedS": round(time.monotonic() - began, 1), "stage": stage, "via": via}
         if stage is not None and stage >= 200:
             return {"reached": True, "waitedS": round(time.monotonic() - began, 1), "stage": stage, "via": "done"}
@@ -384,7 +401,7 @@ def register(mcp, native, manager, mode):
         000206C5, MG01WardScene 0009152B, MG01WardGetInPlace 000E0C65, MG01WardPostScene 0009152F): it waits up to
         lecture_wait_s (0-300, default 30, not counted in timeout_s) for one of them, `lectureWait` in the reply.
         The cue is watched from the moment the call starts (a line said while walking is not lost) and, when
-        it is not seen within 25 s but the ward scene is up or MG01 sits at stage 50, the ward is cast anyway
+        it is not seen within 25 s but the ward scene is up, the ward is cast anyway
         (`cueFallback`). While held, magicka is refilled every 8 s. When Tolfdir's conversation will not open
         (he is in a scene) and the spell is missing, allow_console_spell adds the Lesser Ward with the console.
         Reply: ok, `stage` (MG01 after), MG01Before/MG01After, and on failure reason, stuckAt, `scenes` (what
@@ -393,7 +410,7 @@ def register(mcp, native, manager, mode):
         not-in-hall) unless go_to_hall=true, which walks there first (go_to_location). When the classroom scene
         (the debate: MG01ClassroomScene) is up it is NOT the cast step: no topics are taken and nothing is held;
         the call waits up to ward_wait_s (0-600, default 240, not counted in timeout_s) for the ward step
-        (MG01WardScene / WardGetInPlace up, or MG01 stage 50), standing in place, and fails with
+        (MG01WardScene / WardGetInPlace up or Tolfdir's ward line said; MG01 stage 50 is NOT the signal, it holds all lecture), standing in place, and fails with
         `debate-not-finished` when that runs out (`wardWait` in the reply)."""
         if not 10 <= timeout_s <= 300 or not 0 <= scene_wait_s <= 600 or not 0 <= lecture_wait_s <= 300 \
                 or not 0 <= ward_wait_s <= 600:
@@ -565,7 +582,7 @@ def register(mcp, native, manager, mode):
                 infos = await scene_infos(native, hex_ref(TOLFDIR))
                 if any(scene_form(i) == WARD_SCENE and i.get("playing") is not False for i in infos):
                     return True
-                return (await quest_stage(native, "MG01")) == 50
+                return False
 
             result = await cast_when_subtitle_impl(
                 native, manager, spell, DEFAULT_SUBTITLE, "left", hold_s, DEFAULT_RELEASE, "MG01", 200, None, face,

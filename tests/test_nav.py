@@ -4,7 +4,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from skyrim_devtools.use import combat, places
+from skyrim_devtools.use import combat, flows, places, player_mode
 from support import Base
 
 
@@ -156,6 +156,27 @@ class NavFallbacks(unittest.TestCase):
         self.assertIn("travel_to_ref 0010F73A", hint)
         self.assertIsNone(places.ladder_hint({"state": "failed", "reason": "timeout"}))
         self.assertIsNotNone(places.ladder_hint({"state": "failed", "reason": "height gap -832"}))
+
+    def test_teleport_refused_across_cells_or_without_navmesh(self):
+        here = {"cell": {"formID": "A"}}
+        near = {"cell": {"formID": "A"}, "pos": [0, 0, 0]}
+        self.assertIsNone(flows.teleport_refusal(here, near, None))
+        self.assertIsNone(flows.teleport_refusal(here, near, {"found": True}))
+        self.assertEqual(flows.teleport_refusal(here, {**near, "cell": {"formID": "B"}}, None), "target-in-another-cell")
+        self.assertEqual(flows.teleport_refusal(here, near, {"found": False, "goalOnMesh": False}), "no-navmesh-point")
+        self.assertIsNone(flows.teleport_refusal(here, near, {"found": False, "goalOnMesh": True}))
+        self.assertEqual(flows.teleport_refusal(here, {"cell": {"formID": "A"}}, None), "target-has-no-position")
+
+    def test_marker_pick_prefers_named_then_story_objective(self):
+        farkas = {"quest": "C00", "text": "Kill the bandit", "tracked": True}
+        story = {"quest": "R1_03c", "text": "[VN] Go down to the Midden", "tracked": True}
+        untracked = {"quest": "X", "text": "x", "tracked": False}
+        chosen, others = player_mode.pick_marker_target([farkas, story, untracked], "")
+        self.assertEqual(chosen["quest"], "R1_03c")
+        self.assertEqual([o["quest"] for o in others], ["C00"])
+        self.assertEqual(player_mode.pick_marker_target([farkas, story], "C00")[0]["quest"], "C00")
+        self.assertEqual(player_mode.pick_marker_target([untracked], "")[0]["quest"], "X")
+        self.assertEqual(player_mode.pick_marker_target([], "")[0], None)
 
 
 if __name__ == "__main__":

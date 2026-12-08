@@ -34,6 +34,24 @@ class PendingParsing(unittest.TestCase):
         self.assertIn("waits for", story_pending.describe(items, 17.5))
         self.assertIn("nothing is booked", story_pending.describe([], 17.5))
 
+    def test_place_parsing(self):
+        cases = {"[VN] Go down to the Midden to meet J'zargo.": "Midden",
+                 "[VN] Meet Nirya in the Arcanaeum after 8 p.m.": "Arcanaeum",
+                 "[VN] Ask Phinis about the recipe in Countenance": "Countenance",
+                 "[VN] Go to the Hall of Attainment for dice before 5 a.m.": "Hall of Attainment",
+                 "[VN] Meet Mirabelle at the Hall of the Elements": "Hall of the Elements",
+                 "[VN] Go to Mirabelle's quarters tonight": "Mirabelle's quarters",
+                 "[VN] Talk to Colette": None, "[VN] Ask Phinis about the recipe": None}
+        for text, place in cases.items():
+            self.assertEqual(story_pending.parse_place(text), place, text)
+
+    def test_text_place_beats_wrong_marker(self):
+        journal = {"quests": [{"title": "Q", "objectives": [{
+            "text": "[VN] Meet Nirya in the Arcanaeum after 8 p.m.", "state": "displayed",
+            "markers": [{"map": {"cell": "Hall of the Elements"}}]}]}]}
+        item = story_pending.vn_objectives(journal, 9)[0]
+        self.assertEqual((item["place"], item["placeSource"]), ("Arcanaeum", "text"))
+
     def test_place_from_text_without_marker(self):
         journal = {"quests": [{"title": "Q", "objectives": [{"text": "[VN] Try the recipe at the forge (dangerous Midden)",
                                                              "state": "displayed"}]}]}

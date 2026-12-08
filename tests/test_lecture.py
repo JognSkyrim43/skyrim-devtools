@@ -88,9 +88,12 @@ class LectureDebate(Base):
     def test_ward_step_detection(self):
         self.assertFalse(lecture.at_ward_step([{"formID": "000206C5", "playing": True}], 30))
         self.assertTrue(lecture.at_ward_step([{"formID": "0009152B", "playing": True}], 30))
-        self.assertTrue(lecture.at_ward_step([], 50))
-        self.assertFalse(lecture.at_ward_step([], 200))
-        self.assertFalse(lecture.at_ward_step([], None))
+        # round J: stage 50 holds through the whole lecture, it must not count as the ward step
+        self.assertFalse(lecture.at_ward_step([{"formID": "000206C5", "playing": True}], 50))
+        self.assertFalse(lecture.at_ward_step([], 50))
+        self.assertTrue(lecture.at_ward_step([], 50, cue_seen=True))
+        self.assertTrue(lecture.is_ward_cue("Would you mind helping me with the demonstration?"))
+        self.assertFalse(lecture.is_ward_cue("I'm not really sure what to think"))
 
     def test_hall_check(self):
         self.assertTrue(lecture.is_hall({"name": "Hall of the Elements"}))

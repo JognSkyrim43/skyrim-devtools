@@ -290,6 +290,80 @@ def not_found_hint(npc, failure):
             "Pass a hex refID instead (quest_targets / quest_get show alias refs), or enable the NPC first.")
 
 
+FALL_DEPTH = 1200   # units below the landing point that count as having fallen through the world
+
+
+def teleport_refusal(me, target, plan):
+    """Why a teleport onto `target` (a Ref.get reply) must not happen, or None. Refuses a target in another cell (a
+    load door's far side: the position belongs to the other cell's coordinates, round J fell to z -5795 there) and one
+    with no valid navmesh point (Nav.plan found nothing and the goal is not on the mesh). plan None = unknown, allowed
+    when the cells match. Pure, for tests."""
+    here = ((me or {}).get("cell") or {}).get("formID")
+    there = ((target or {}).get("cell") or {}).get("formID")
+    if not (target or {}).get("pos"):
+        return "target-has-no-position"
+    if here and there and here != there:
+        return "target-in-another-cell"
+    if not here or not there:
+        return "cell-unknown"
+    if isinstance(plan, dict) and not plan.get("found") and not plan.get("goalOnMesh"):
+        return "no-navmesh-point"
+    return None
+
+
+def plan_unreachable(plan):
+    """True when a Nav.plan reply says the goal cannot be walked to from here: nothing found, not complete and the goal
+    is not on the mesh (a ladder, trapdoor or cliff in between). Missing/odd replies are NOT unreachable. Pure."""
+    return isinstance(plan, dict) and plan.get("found") is False and not plan.get("goalOnMesh")
+
+
+async def unreachable_goal(native, goal, via=None, route=None):
+    """A refusal dict for nav_goto when the goal is a reference in the player's own cell, close by (under 6000 units,
+    no waypoints, no global route) and Nav.plan finds no walkable way (round J: the Midden's lower level lies
+    across a ladder, the walk went off the edge). None when it may go ahead or anything is unknown."""
+    if not isinstance(goal, dict) or not goal.get("refID") or via or route == "global":
+        return None
+    with suppress(GameError, TimeoutError, KeyError, TypeError):
+        me = await native("Player.state")
+        target = await native("Ref.get", refID=goal["refID"])
+        same = ((me.get("cell") or {}).get("formID") == (target.get("cell") or {}).get("formID"))
+        if not same or not me.get("pos") or not target.get("pos") or math.dist(me["pos"], target["pos"]) >= 6000:
+            return None
+        plan = await native("Nav.plan", refID=goal["refID"])
+        if plan_unreachable(plan):
+            return {"ok": False, "reason": "no-navmesh-path", "goal": goal,
+                    "plan": {k: plan.get(k) for k in ("found", "complete", "goalOnMesh", "note")},
+                    "hint": ("no walkable path from here to the goal (a ladder, trapdoor or cliff in between): nothing "
+                             "was started. Take the ladder/stairs first (nav_goto its ref with activate), or "
+                             "travel_to_ref the goal (a relocation: log it)")}
+    return None
+
+
+async def safe_teleport(native, manager, ref_id, wait_s=15, radius=400):
+    """Player.teleport onto a reference, only when teleport_refusal allows it, then undo it when the player fell through
+    the world. Returns {ok, reason?, ...}; never leaves the player below the floor."""
+    me = await native("Player.state")
+    target = await native("Ref.get", refID=ref_id)
+    plan = None
+    with suppress(GameError):
+        plan = await native("Nav.plan", refID=ref_id)
+    refusal = teleport_refusal(me, target, plan)
+    if refusal:
+        return {"ok": False, "reason": f"teleport-refused:{refusal}", "refID": ref_id}
+    origin = me.get("pos")
+    await native("Player.teleport", refID=ref_id)
+    arrived = await wait_near(native, manager, ref_id, wait_s, radius=radius)
+    with suppress(GameError):
+        after = await native("Player.state")
+        floor = target["pos"][2] - FALL_DEPTH
+        if after.get("pos") and after["pos"][2] < floor:
+            if origin:
+                await native("Player.teleport", x=origin[0], y=origin[1], z=origin[2] + 20)
+            return {"ok": False, "reason": "teleport-fell", "refID": ref_id, "fellTo": after["pos"][2],
+                    "returnedTo": origin}
+    return {"ok": bool(arrived.get("ok")), "arrival": arrived, "refID": ref_id}
+
+
 async def wait_near(native, manager, ref_id, timeout_s, radius=1500):
     """After a teleport onto an actor: wait until the world is loaded and the player is within `radius` of it.
     The cell id from a lookup can be stale (unloaded persistent actors), so position decides, not the cell; an

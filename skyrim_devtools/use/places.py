@@ -144,8 +144,12 @@ async def take_door(native, manager, door, deadline, on_combat="stop"):
         trip["distanceAfterWalk"] = None if near is None else round(near)
         if near is None or near > 250:
             # a timed-out walk that still stands far from the door: step onto it (never across a map)
-            await native("Player.teleport", refID=door)
-            await flows.wait_near(native, manager, door, 15, radius=400)
+            moved = await flows.safe_teleport(native, manager, door)
+            if not moved["ok"] and str(moved.get("reason", "")).startswith(("teleport-refused", "teleport-fell")):
+                return {"ok": False, **trip, "reason": moved["reason"], "hint": (
+                    f"the walk to the door failed ({walk.get('reason')}) and teleporting onto it was refused "
+                    f"({moved['reason']}): a door across a ladder or trapdoor gap has no valid point here. Reach it "
+                    "by a route that walks (nav_goto a nearer ref, the ladder/stairs) instead of a teleport")}
         else:
             trip["via"] = "walk-then-activate"  # close enough: the walk only missed the activation
         with suppress(GameError):

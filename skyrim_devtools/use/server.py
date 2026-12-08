@@ -2130,6 +2130,8 @@ def build_server(manager, recorder=None, board=None):
                       onCombat=on_combat, onDialogue=on_dialogue, onMessageBox=on_message_box,
                       onMenu=on_menu, invulnerable=invulnerable, via=via, route=route,
                       activate=True if activate else None, stuck=stuck)
+        if refusal := await flows.unreachable_goal(native, goal, via, route):
+            return dumps(refusal)
         if on_combat == "resume":
             params["onCombat"] = "stop"  # the trip ends on combat; nav_wait resumes it once the enemies are dead
         manager.last_nav = {"session": manager.session_id, "params": dict(params), "resumes": 0}
