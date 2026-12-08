@@ -49,6 +49,13 @@ KEY_NAMES = set("abcdefghijklmnopqrstuvwxyz0123456789") | {
 }
 
 
+def _goal(goal):
+    try:
+        return flows.goal_dict(goal or {})
+    except GameError:
+        return {}
+
+
 class PlayerMode:
     def __init__(self, recorder, enabled=None):
         self.enabled = (os.environ.get("SKYRIM_USE_NAIVE", "").strip().casefold() in {"1", "on", "true"}
@@ -87,7 +94,7 @@ class PlayerMode:
                 or args.get("on_dialogue") not in (None, "stop", "wait")
                 or args.get("on_message_box") not in (None, "stop", "wait")
                 or args.get("on_menu") not in (None, "stop", "wait")
-                or "questTarget" in (args.get("goal") or {})))
+                or "questTarget" in _goal(args.get("goal"))))
         )
         if blocked:
             raise GameError(f"{name} is unavailable in naive mode (a blind-player run). Use player controls, "

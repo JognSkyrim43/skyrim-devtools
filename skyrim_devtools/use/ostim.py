@@ -478,6 +478,8 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                          since=None, timeout_s=30, wait_for_overlay=True, _tick=None):
         if action not in ("mark", "start", "end"):
             raise GameError("action is mark, start or end")
+        if story == flows.ANY_STORY:
+            story = None  # wait_for_story=true: any story
         if action == "end" and since is None and run_id is None:
             raise GameError("end needs a run_id or a cursor from before the scene started")
         log = getattr(manager.host, "ostim_log_path", None) or manager.config.get("ostimLog")

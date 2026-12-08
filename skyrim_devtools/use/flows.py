@@ -24,6 +24,44 @@ START_ATTEMPTS = 3
 SHOWN_STATES = {"displayed", "completedDisplayed", "failedDisplayed"}
 
 
+ANY_STORY = "*"
+
+
+def story_filter(value):
+    """wait_for_story arrives as a story id (str), a bool or an int (agents pass true / 1 for "any story"). Returns
+    None when off (None, False, 0, "", "false"), ANY_STORY for true / 1 / "true" / "any", else the story id."""
+    if value is None or value is False:
+        return None
+    if value is True:
+        return ANY_STORY
+    if isinstance(value, int):
+        return ANY_STORY if value == 1 else None if value == 0 else str(value)
+    text = str(value).strip()
+    if text.casefold() in {"", "false", "no", "off", "0", "none"}:
+        return None
+    if text.casefold() in {"true", "yes", "on", "1", "any", "*"}:
+        return ANY_STORY
+    return text
+
+
+def goal_dict(goal):
+    """nav_goto goal as a dict; a string is a placed ref id (hex, optional 0x) or a JSON object."""
+    if isinstance(goal, dict):
+        return goal
+    if isinstance(goal, str):
+        text = goal.strip()
+        if text.startswith("{"):
+            try:
+                value = json.loads(text)
+            except ValueError:
+                value = None
+            if isinstance(value, dict):
+                return value
+        if re.fullmatch(r"(?:0[xX])?[0-9A-Fa-f]{1,8}", text):
+            return {"refID": text}
+    raise GameError('goal is an object like {"refID": "0001A2B3"} or a placed reference id string')
+
+
 def dumps(value):
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
