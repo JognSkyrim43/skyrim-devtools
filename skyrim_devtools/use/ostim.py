@@ -925,14 +925,16 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
 
     @mcp.tool()
     async def osv_story(story: str | None = None, actor: str | None = None, steps: list[str] | None = None,
-                        until_beat: str | None = None, max_steps: int = 40, timeout_s: float = 60,
+                        until_beat: str | None = None, max_steps: int = 40, timeout_s: float | None = None,
                         choices: list[int | str] | None = None, start_prompt: str | None = None,
                         finish: bool = False) -> str:
         """Start an OStim VN story or drive an active one. actor is an optional placed hex NPC ref.
         steps are explicit "next" or "choose <index>" operations. With choices, drive to the end
         (or until_beat) using the supplied zero-based indexes in order. An empty list drives until
         the first decision or the end. Without choices, until_beat repeats Next and stops at choices.
-        With no story argument, waits (at most timeout_s, default 60) for a dialogue-triggered story to become active; when none does
+        With no story argument it drives the story that is running; when none is, it returns at once with
+        reason no-story-running. To wait for a dialogue-triggered story to become active, pass timeout_s
+        (at most that long; default 60 when start_prompt is given) or start_prompt; when none starts
         the reply has storyState and storyPending (what the booked story waits for: place, hour window). start_prompt
         optionally selects Here or Follow me on the matching story-location prompt as it appears.
         Dismisses tutorials during startup and steps. timeout_s bounds each wait and max_steps
@@ -951,6 +953,9 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
         if len(steps) > 200 or any(not story_driver.STEP.fullmatch(step) or
                                    step.startswith("choose ") and int(step.split()[1]) >= 2**31 for step in steps):
             raise GameError('steps takes up to 200 entries of "next" or "choose <index>"')
+        wait_for_start = story is None and (timeout_s is not None or start_prompt is not None)
+        if timeout_s is None:
+            timeout_s = 60
         if not 1 <= max_steps <= 200 or not 0 < timeout_s <= 120:
             raise GameError("max_steps must be 1 to 200 and timeout_s in (0, 120]")
         if actor is not None and story is None:
@@ -995,11 +1000,11 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                         pass
             else:
                 began = time.monotonic()
-                deadline = began + timeout_s
+                deadline = began + (timeout_s if wait_for_start else 0)
                 selected_prompt = False
                 while True:
                     await tutorial()
-                    playing = await call_osv("playing", timeout_s=max(0, min(3, deadline - time.monotonic())),
+                    playing = await call_osv("playing", timeout_s=max(1 if not wait_for_start else 0, min(3, deadline - time.monotonic())),
                                              load_epoch=epoch)
                     if playing.get("value") or not playing["ok"] or time.monotonic() >= deadline:
                         break
@@ -1018,6 +1023,10 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                 if not playing.get("value"):
                     failed = {**state, "ok": False, "reason": playing.get("reason", "no-active-story"),
                               "waitedS": round(time.monotonic() - began, 1)}
+                    if not wait_for_start and playing["ok"]:
+                        failed.update(reason="no-story-running",
+                                      hint="no story is running; pass timeout_s to wait for a dialogue-triggered one, "
+                                           "or start one with story=")
                     with suppress(Exception):
                         await pending_hint(failed, time.monotonic() - began)
                     return json.dumps(failed)

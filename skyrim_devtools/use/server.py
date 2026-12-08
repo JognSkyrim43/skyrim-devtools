@@ -1009,13 +1009,20 @@ def build_server(manager, recorder=None, board=None):
         return dumps(result)
 
     @mcp.tool()
-    async def story_start(story_or_quest: str, move: str = "none", alias: str | None = None,
-                          timeout_s: float = 15) -> str:
+    async def story_start(story_or_quest: str | None = None, move: str = "none", alias: str | None = None,
+                          timeout_s: float = 15, story: str | None = None) -> str:
         """Find a story's configured start NPC or a quest's first objective NPC (falling back to its
         actor aliases). Returns the placed ref ID and current location. Optional alias picks a named
         quest alias. move=player brings the player to the NPC; move=npc brings the NPC to the player.
         If several candidates remain, returns them for inspection. Configure storyStarts entries with
-        refID or quest and optional alias for stories with mod-specific triggers."""
+        refID or quest and optional alias for stories with mod-specific triggers. `story` is an alias of
+        story_or_quest."""
+        if story_or_quest is None:
+            story_or_quest = story
+        elif story is not None and story != story_or_quest:
+            raise GameError("pass story or story_or_quest, not two different values")
+        if not isinstance(story_or_quest, str) or not story_or_quest.strip():
+            raise GameError("story_or_quest (or story) is required")
         if move not in {"none", "player", "npc"}:
             raise GameError("move is none, player or npc")
         catalog = manager.config.get("storyStarts", {})
