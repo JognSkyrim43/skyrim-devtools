@@ -421,6 +421,30 @@ async def walk_to_marker(native, manager, quest, timeout_s):
 
 AUTO_SETTLE_S = 4.0
 OVERLAY_NOT_YET = {"overlay-closed", "overlay-has-no-cursor", "overlay-unavailable"}
+# Open menus that never cover the OStim VN panel: MagelightFocus is up for the whole story (Magelight UI).
+NON_BLOCKING_MENUS = frozenset({"magelightfocus"})
+
+
+async def menu_blocks_overlay(native):
+    """True when a game menu that really covers the VN panel is open. VN.overlay answers game-menu-open while a
+    non-blocking menu (MagelightFocus) is listed; those are ignored here. If the list cannot be read, it blocks."""
+    try:
+        menus = await native("UI.listMenus")
+    except GameError:
+        return True
+    names = [str(m.get("name", "")) for m in menus if isinstance(m, dict) and m.get("open")]
+    return any(name.casefold() not in NON_BLOCKING_MENUS for name in names)
+
+
+async def overlay_forward(native):
+    """VN.overlay forward; a game-menu-open refusal caused only by a non-blocking menu is retried (a second call
+    goes on), so only a menu that really covers the panel is reported as game-menu-open."""
+    for attempt in range(3):
+        result = await native("VN.overlay", action="forward", retry_on_disconnect=False)
+        if result.get("reason") != "game-menu-open" or await menu_blocks_overlay(native):
+            return result
+        await asyncio.sleep(0.3)
+    return result
 
 
 async def overlay_call(native, wait_s, **params):
@@ -430,6 +454,8 @@ async def overlay_call(native, wait_s, **params):
     began = time.monotonic()
     while True:
         result = await native("VN.overlay", retry_on_disconnect=False, **params)
+        if result.get("reason") == "game-menu-open" and not await menu_blocks_overlay(native):
+            result = {**result, "reason": "overlay-has-no-cursor"}  # only MagelightFocus: not a blocker, retry
         waited = time.monotonic() - began
         pending = (result.get("reason") in OVERLAY_NOT_YET or
                    (params.get("action") == "read" and result.get("open") is False))
@@ -630,7 +656,7 @@ def register(mcp, native, manager, mode, sleep_at_bed):
             mode.kit_used = True
             try:
                 return output(await native("Playtest.starterKit", retry_on_disconnect=False))
-            except GameError as error:
+            except GameError:
                 if error.rpc_code is not None:
                     mode.kit_used = False
                 raise

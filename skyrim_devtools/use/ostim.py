@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from . import flows, playtest, story_driver, story_pending as pending
 from .manager import GameError, input_ready
+from .player_mode import overlay_forward
 
 META = re.compile(r"scene start \(thread (\d+)\): metadata \[([^]]*)\]")
 VERSION = re.compile(r"scene start \(thread (\d+)\): story (\S+) plays its version (\S+)")
@@ -359,12 +360,12 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                                "endChoiceNote": note, "cleanEnd": cleaned, "panelOpen": not cleaned.get("panelClosed"),
                                "speaker": before.get("speaker"), "line": before.get("line")})
         began = time.monotonic()
-        pressed = await native("VN.overlay", action="forward", retry_on_disconnect=False)
+        pressed = await overlay_forward(native)
         while not pressed.get("ok") and time.monotonic() - began < max(timeout_s, 1):
             if pressed.get("reason") == "game-menu-open":
                 break
             await asyncio.sleep(0.4)  # Next is disabled while the scene moves or a beat loads
-            pressed = await native("VN.overlay", action="forward", retry_on_disconnect=False)
+            pressed = await overlay_forward(native)
         await asyncio.sleep(0.25)
         after = await overlay_call(native, 1.5, action="read")
         now = (after.get("speaker") or "", after.get("line") or "")
@@ -572,7 +573,7 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
             panel = await native("VN.overlay", action="read", retry_on_disconnect=False)
             if panel.get("open") and panel.get("end") and panel.get("canForward") and not pressed:
                 pressed = True  # the end beat's last line waits for one more Next to close the story
-                await native("VN.overlay", action="forward", retry_on_disconnect=False)
+                await overlay_forward(native)
                 final_next = True
                 await asyncio.sleep(0.5)
                 continue
@@ -615,7 +616,7 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
             picked = await native("VN.overlay", action="pick", text=closer["text"], retry_on_disconnect=False)
             note = f"picked {closer['text']!r} as a player would" if picked.get("ok") else None
         if note is None:
-            await native("VN.overlay", action="forward", retry_on_disconnect=False)
+            await overlay_forward(native)
             note = f"end choices {[o['text'] for o in options]} left alone; Next pressed to close the panel"
         await asyncio.sleep(0.5)
         return note, await clean_end_checks(release_held=release_held)
@@ -702,7 +703,7 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                 picked = await native("VN.overlay", action="pick", text=closer["text"], retry_on_disconnect=False)
                 note = f"picked {closer['text']!r} as a player would" if picked.get("ok") else None
                 if note is None:
-                    await native("VN.overlay", action="forward", retry_on_disconnect=False)
+                    await overlay_forward(native)
                     note = f"end choices {[o['text'] for o in options]} left alone; Next pressed to close the panel"
                 await asyncio.sleep(0.5)
                 cleaned = await clean_end_checks(release_held=release_held)
@@ -717,7 +718,7 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                 return json.dumps(finish("timeout", ok=False))
             if steps >= max_steps:
                 return json.dumps(finish("max-steps", ok=False))
-            pressed = await native("VN.overlay", action="forward", retry_on_disconnect=False)
+            pressed = await overlay_forward(native)
             if pressed.get("ok"):
                 steps += 1
                 await asyncio.sleep(0.1)
