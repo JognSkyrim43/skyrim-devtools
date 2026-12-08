@@ -608,6 +608,8 @@ def build_server(manager, recorder=None, board=None):
 
     MOVETO = re.compile(r"\s*moveto\s+(\S+)", re.IGNORECASE)
 
+    COC = re.compile(r"\s*(?:coc|centeroncell)\s+(\S+)", re.IGNORECASE)
+
     async def where_is(who):
         """(position, cell, ref id) of the player, a hex reference or the console selection; None when unknown."""
         try:
@@ -628,6 +630,8 @@ def build_server(manager, recorder=None, board=None):
         """Console.execute that waits out "console not available yet" for wait_s seconds, and checks a moveto:
         returns (result, note). note is None unless moveto left the mover where it was."""
         probe = None
+        coc = COC.match(command)
+        coc_before = await where_is("player") if coc and manager.has_method("Player.state") else None
         if MOVETO.match(command) and manager.has_method("Ref.get"):
             probe = await where_is(target if target != "none" else "player")
         end = time.monotonic() + wait_s
@@ -643,6 +647,16 @@ def build_server(manager, recorder=None, board=None):
                                         "then call again") from error
                     raise
                 await asyncio.sleep(0.5)
+        if coc_before and coc_before[0]:
+            for _ in range(16):  # up to ~8 s: a coc loads the cell; a bad cell id prints nothing and does nothing
+                await asyncio.sleep(0.5)
+                after = await where_is("player")
+                if after and after[0] and (after[1] != coc_before[1] or math.dist(after[0], coc_before[0]) >= 10):
+                    return result, None
+            return result, (f"NOTE: the player is still at the same position in the same cell after {coc.group(1)!r}: "
+                            "no such cell id/editor ID (the console prints nothing for a bad one), or the cell has no "
+                            "interior marker. List ids with nav_places or quest_targets; travel_to_ref / nav_goto "
+                            "{\"cell\": ...} move by reference.")
         if probe is None or not probe[0]:
             return result, None
         await asyncio.sleep(0.5)  # the engine queues MoveTo

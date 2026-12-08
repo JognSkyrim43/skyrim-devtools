@@ -159,5 +159,21 @@ class ToolArgumentCoercion(Base):
                 self.assertNotIn("validation", str(error).lower())
 
 
+class ConsoleCoc(Base):
+
+    async def test_coc_to_a_bad_cell_id_reports_that_nothing_moved(self):
+        self.methods("Player.state")
+        self.socket.results["Player.state"] = {"pos": [1, 2, 3], "cell": {"formID": "0000ABCD"}}
+        reply = await self.tool("console_batch", commands=["coc NoSuchCell"])
+        self.assertIn("no such cell", reply["results"][0]["note"])
+
+    async def test_coc_that_changes_the_cell_has_no_note(self):
+        self.methods("Player.state")
+        self.socket.results["Player.state"] = [{"pos": [1, 2, 3], "cell": {"formID": "0000ABCD"}},
+                                               {"pos": [9, 9, 9], "cell": {"formID": "00001234"}}]
+        reply = await self.tool("console_batch", commands=["coc WhiterunBanneredMare"])
+        self.assertNotIn("note", reply["results"][0])
+
+
 if __name__ == "__main__":
     unittest.main()
