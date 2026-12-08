@@ -1,7 +1,9 @@
 import asyncio
 import json
 import unittest
+from unittest.mock import AsyncMock, patch
 
+from skyrim_devtools import smoke
 from skyrim_devtools.smoke import WindowsHost
 from skyrim_devtools.use.health import HealthWatch, evaluate, growth_per_min, parse_health
 import test_use
@@ -133,6 +135,7 @@ class HostStopTests(unittest.TestCase):
     def test_stop_resets_the_host_after_the_session_ends(self):
         async def scenario():
             host, calls = self.host([{"phase": "stopped"}])
+            host.wait_idle = AsyncMock(return_value={"idle": True})
             result = await host.stop("a" * 32)
             self.assertEqual(result["phase"], "stopped")
             self.assertEqual(calls[-1], ("reset", False))
@@ -141,7 +144,9 @@ class HostStopTests(unittest.TestCase):
     def test_stop_kills_leftovers_when_the_session_never_ends(self):
         async def scenario():
             host, calls = self.host([{"phase": "running"}])
-            with self.assertRaises(TimeoutError):
+            async def never_ends(*args, **kwargs):
+                raise TimeoutError("Windows shutdown")
+            with patch.object(smoke, "observe", never_ends), self.assertRaises(TimeoutError):
                 await host.stop("a" * 32, grace=1)
             self.assertEqual(calls[-1], ("reset", True))
         run(scenario())

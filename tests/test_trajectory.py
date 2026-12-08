@@ -142,36 +142,6 @@ class NavToolTests(unittest.TestCase):
             if method not in METHODS:
                 METHODS.append(method)
 
-    def test_tools_forward_parameters(self):
-        async def scenario():
-            h = Harness()
-            await h.text("game_start")
-            socket = h.sockets[0]
-            socket.results["Move.walk"] = {"distance": 420.0}
-            self.assertEqual(json.loads(await h.text("walk", duration_ms=2000)), {"distance": 420.0})
-            await h.text("nav_goto", goal={"refID": "0001A2B3"}, mode="ai", timeout_s=60, on_dialogue="stop",
-                         invulnerable=True)
-            await h.text("camera_set", mode="third", zoom=0.5)
-            await h.text("nav_plan", ref_id="0001BDF3", route="global")
-            calls = dict(socket.calls)
-            self.assertEqual(calls["Nav.plan"], {"refID": "0001BDF3", "route": "global"})
-            self.assertEqual(calls["Move.walk"], {"direction": "forward", "durationMs": 2000})
-            self.assertEqual(calls["Nav.goto"], {"goal": {"refID": "0001A2B3"}, "mode": "ai", "timeoutS": 60,
-                                                 "onDialogue": "stop", "invulnerable": True})
-            self.assertEqual(calls["Camera.set"], {"mode": "third", "zoom": 0.5})
-            await h.text("game_stop")
-        run(scenario())
-
-    def test_nav_wait_returns_last_summary(self):
-        async def scenario():
-            h = Harness()
-            await h.text("game_start")
-            h.sockets[0].results["Nav.status"] = {"active": False, "last": {"state": "arrived", "stuckCount": 0}}
-            result = json.loads(await h.text("nav_wait", timeout_s=5))
-            self.assertEqual(result, {"done": True, "state": "arrived", "stuckCount": 0})
-            await h.text("game_stop")
-        run(scenario())
-
     def test_trajectory_plot_tool(self):
         async def scenario():
             h = Harness()

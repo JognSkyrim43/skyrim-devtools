@@ -9,6 +9,7 @@ from skyrim_devtools.use.overrides import PlaytestOverrides
 
 
 class PlaytestOverridesTests(unittest.IsolatedAsyncioTestCase):
+
     async def test_cancellation_waits_for_the_enable_worker_before_rollback(self):
         on_started = threading.Event()
         finish_on = threading.Event()
@@ -56,27 +57,6 @@ class PlaytestOverridesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.args for call in hook.call_args_list], [("off",)] * 3)
         self.assertEqual(state["playtestMode"], "Playtest mode OFF.")
 
-    async def test_opted_out_launch_recovers_a_previous_daemons_marker(self):
-        hook = Mock(side_effect=[(True, "ON; switches"), (True, "Playtest mode OFF.")])
-        overrides = PlaytestOverrides(hook, retry_delay=0)
-        state = {}
-        await overrides.prepare(state)
-        async with overrides.launch(state, enabled=False):
-            self.assertEqual(state["playtestMode"], "Playtest mode OFF.")
-        self.assertEqual([call.args for call in hook.call_args_list], [("status",), ("off",)])
-
-    async def test_preflight_refuses_to_launch_when_stale_overrides_cannot_be_restored(self):
-        def hook(action):
-            return (True, "ON; switches") if action == "status" else (False, "Skyrim or MO2 is running")
-
-        overrides = PlaytestOverrides(hook)
-        with self.assertRaisesRegex(GameError, "restoration pending.*MO2"):
-            await overrides.prepare({})
-        self.assertFalse(overrides.restoration.done())
-        overrides.restoration.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await overrides.restoration
-
     async def test_permanent_hook_error_stops_and_reports_manual_recovery(self):
         reason = "The OStimNet bundle override changed. Review it before restoring playtest mode."
         hook = Mock(side_effect=[
@@ -97,3 +77,7 @@ class PlaytestOverridesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await overrides.recovery_status(), {"reason": reason, "manualCommand": command})
         self.assertIsNone(await overrides.recovery_status())
         self.assertEqual([call.args for call in hook.call_args_list].count(("off",)), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

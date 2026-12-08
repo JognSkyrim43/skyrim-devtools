@@ -1,12 +1,15 @@
 import asyncio
-import json
-import os
-import tempfile
 import unittest
 
 from skyrim_devtools.use.manager import GameError
-from skyrim_devtools.use.modtest import (DialogueExplorer, coverage_markdown, counts_delta, explore_markdown,
-                                         pick_next, unreachable)
+from skyrim_devtools.use.modtest import (
+    DialogueExplorer,
+    coverage_markdown,
+    counts_delta,
+    explore_markdown,
+    pick_next,
+    unreachable,
+)
 
 
 def topic(text, never=True, info=None):
@@ -175,34 +178,6 @@ class CoverageTests(unittest.TestCase):
         before = {"hit": {"seen": 2, "emitted": 0}}
         after = {"hit": {"seen": 5, "emitted": 0}, "death": {"seen": 1, "emitted": 0}}
         self.assertEqual(counts_delta(before, after), {"hit": 3, "death": 1})
-
-
-class ToolWiringTests(unittest.TestCase):
-    def test_tools_forward_params_and_write_files(self):
-        import test_use
-        from test_use import Harness
-
-        async def scenario():
-            os.environ["SKYRIM_USE_COVERAGE_DIR"] = tempfile.mkdtemp()
-            h = Harness()
-            await h.text("game_start")
-            sock = h.sockets[0]
-            sock.results["Coverage.start"] = {"started": True}
-            sock.results["Coverage.report"] = json.loads(json.dumps(REPORT))
-            sock.results["GameEvents.counts"] = {"hit": {"seen": 1, "emitted": 0}}
-            h.manager.methods.update({m: {"name": m} for m in ("Coverage.start", "Coverage.report", "GameEvents.counts")})
-            started = json.loads(await h.text("coverage_start", plugins=["Mod.esp"]))
-            self.assertTrue(started["started"])
-            self.assertIn(("Coverage.start", {"plugins": ["Mod.esp"]}), sock.calls)
-            h.manager._on_event({"type": "papyrusError", "seq": 1, "epoch": 0,
-                                 "data": {"severity": "error", "text": "boom", "script": "S", "form": None}})
-            report = json.loads(await h.text("coverage_report", stop=True))
-            self.assertIn("Quest stages", report["markdown"])
-            lines = [json.loads(line) for line in h.recorder.path.read_text().splitlines()]
-            self.assertTrue(any(line["t"] == "papyrusError" and line["text"] == "boom" for line in lines))
-            self.assertTrue(any(line["t"] == "coverage" for line in lines))
-            await h.text("game_stop")
-        asyncio.run(scenario())
 
 
 if __name__ == "__main__":

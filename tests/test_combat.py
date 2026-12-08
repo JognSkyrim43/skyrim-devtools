@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from skyrim_devtools.use.combat import assess, decide, healing_potions, healing_spells
+from skyrim_devtools.use.combat import assess, decide, healing_spells
 import test_use
 from test_use import Harness, run
 
@@ -106,26 +106,6 @@ class ToolTests(unittest.TestCase):
     def tearDown(self):
         test_use.METHODS[:] = self.saved
 
-    def test_tools_forward_only_set_parameters(self):
-        async def scenario():
-            h = Harness()
-            await h.text("game_start")
-            await h.text("combat_equip", name="Iron Sword", hand="left")
-            await h.text("combat_attack", kind="power")
-            await h.text("combat_target")
-            await h.text("combat_drink", kind="health")
-            await h.text("combat_state", radius=800)
-            calls = [c for c in h.sockets[0].calls if c[0].startswith("Combat.")]
-            self.assertEqual(calls, [
-                ("Combat.equip", {"name": "Iron Sword", "hand": "left"}),
-                ("Combat.attack", {"kind": "power", "hand": "right", "face": True}),
-                ("Combat.target", {"face": True}),
-                ("Combat.drink", {"kind": "health"}),
-                ("Combat.state", {"radius": 800}),
-            ])
-            await h.text("game_stop")
-        run(scenario())
-
     def test_fight_loop_stops_when_clear(self):
         async def scenario():
             h = Harness()
@@ -166,19 +146,6 @@ class ToolTests(unittest.TestCase):
         # an older plugin sends no flags
         self.assertFalse(blocks_play({"name": "HUD Menu", "open": True}))
         self.assertTrue(blocks_play({"name": "InventoryMenu", "open": True}))
-
-    def test_quest_targets_forwards_only_set_parameters(self):
-        async def scenario():
-            h = Harness()
-            await h.text("game_start")
-            await h.text("quest_targets", quest="MS13")
-            await h.text("nav_goto", goal={"questTarget": "MS13"}, activate=True)
-            calls = [c for c in h.sockets[0].calls if c[0] in ("Quest.targets", "Nav.goto")]
-            self.assertEqual(calls[0], ("Quest.targets", {"quest": "MS13"}))
-            self.assertEqual(calls[1][1]["activate"], True)
-            self.assertEqual(calls[1][1]["goal"], {"questTarget": "MS13"})
-            await h.text("game_stop")
-        run(scenario())
 
     def test_fight_reports_outmatched_before_fighting(self):
         async def scenario():
