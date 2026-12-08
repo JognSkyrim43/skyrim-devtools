@@ -455,6 +455,145 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
         Requires a readable OStim VN log."""
         return await wait_scene(action, story, version, run_id, thread_id, since, timeout_s, wait_for_overlay)
 
+    async def ostim_menu_names():
+        menus = await native("UI.listMenus")
+        return [m["name"] for m in menus if m.get("open") and re.search(r"ostim|osv", m["name"], re.IGNORECASE)]
+
+    async def clean_end_checks(wait_s=15.0, release_held=True):
+        """After a story's end beat: wait until the OStim VN panel is closed, no OStim menu is open and
+        OSVCall playing is empty (thread ended), then release actors the tools still hold."""
+        began = time.monotonic()
+        checks = {}
+        pressed = False
+        final_next = False
+        while True:
+            panel = await native("VN.overlay", action="read", retry_on_disconnect=False)
+            if panel.get("open") and panel.get("end") and panel.get("canForward") and not pressed:
+                pressed = True  # the end beat's last line waits for one more Next to close the story
+                await native("VN.overlay", action="forward", retry_on_disconnect=False)
+                final_next = True
+                await asyncio.sleep(0.5)
+                continue
+            menus = await ostim_menu_names()
+            try:
+                playing = await call_osv("playing", timeout_s=3)
+            except (GameError, TimeoutError):
+                playing = {"ok": False}
+            checks = {"pressedFinalNext": final_next, "panelClosed": not panel.get("open"), "menusClosed": not menus,
+                      "threadEnded": (not playing.get("value")) if playing.get("ok") else None}
+            if not checks["menusClosed"]:
+                checks["openMenus"] = menus
+            if playing.get("ok") and playing.get("value"):
+                checks["playing"] = playing.get("value")
+            if checks["threadEnded"] is None:
+                checks["note"] = "OSVCall playing gave no answer (no OStim VN log?): thread end not verified"
+            if all(checks[k] is not False for k in ("panelClosed", "menusClosed", "threadEnded")) or time.monotonic() - began >= wait_s:
+                break
+            await asyncio.sleep(0.5)
+        released = []
+        if manager.has_method("Actor.releaseHolds"):
+            with suppress(GameError):
+                if release_held:
+                    released = (await native("Actor.releaseHolds", retry_on_disconnect=False)).get("released") or []
+        checks["actorsReleased"] = True
+        if released:
+            checks["releasedNow"] = released
+            checks["releasedNote"] = "these actors were still held by actor_relocate/osv_setup hold and were released now"
+        checks["clean"] = all(checks[k] is not False for k in ("panelClosed", "menusClosed", "threadEnded"))
+        checks["waitedS"] = round(time.monotonic() - began, 1)
+        return checks
+
+    @mcp.tool()
+    async def vn_advance(until: str = "choice", read: bool = True, max_steps: int = 400, timeout_s: float = 120,
+                         wait_s: float = 6, beats: bool = True, release_held: bool = True) -> str:
+        """Advance the OStim VN panel line by line (Next, every page) in one call, collecting what is read.
+        until=choice (default) stops when choices are on screen and returns them with their 1-based index
+        (pick with vn_pick index=N); until=end advances to the story's end beat (it still stops at a choice,
+        since only a pick can go on: stopped=choice); until=beat:<id> stops once that beat is showing.
+        read=true returns `lines` [{beat, speaker, text}] for every distinct line shown (read=false: only the
+        count). beats=false skips the beat lookup (OSVCall vn-state per new line; 3 failures turn it off).
+        At the end it returns `endBeat` and `cleanEnd`: panelClosed, menusClosed, threadEnded (OSVCall playing
+        empty), actorsReleased (holds left by actor_relocate hold / osv_setup are released now, listed in
+        releasedNow; release_held=false leaves them). Other stops: panel-closed (ended, checked the same way),
+        timeout, max-steps, stalled (Next stays unavailable ~16 s), menu-open (a game menu covers the panel),
+        panel-not-open (no story). A scene that is moving (Next disabled) is waited for, not an error."""
+        from .player_mode import overlay_call
+        target = None
+        if until.startswith("beat:") and until[5:]:
+            target = until[5:]
+        elif until not in ("choice", "end"):
+            raise GameError("until is choice, end or beat:<id>")
+        if not 1 <= max_steps <= 2000 or not 5 <= timeout_s <= 900:
+            raise GameError("max_steps is 1-2000, timeout_s 5-900")
+        use_beats = beats or target is not None
+        began = time.monotonic()
+        deadline = began + timeout_s
+        lines, count, steps, idle, beat_failures = [], 0, 0, 0, 0
+        last_key = story = beat = None
+        opened = False
+        out = {"ok": True, "until": until}
+
+        def entry_choices(shown):
+            options = [c.get("text") if isinstance(c, dict) else c for c in shown.get("choices") or []]
+            return [{"index": i + 1, "text": text} for i, text in enumerate(options)]
+
+        def finish(stopped, **extra):
+            out.update(stopped=stopped, steps=steps, lineCount=count, beat=beat, story=story,
+                       elapsedS=round(time.monotonic() - began, 1), **extra)
+            if read:
+                out["lines"] = lines
+            return out
+
+        while True:
+            shown = await overlay_call(native, wait_s if not opened else 1.5, action="read")
+            if shown.get("reason") == "game-menu-open":
+                return json.dumps(finish("menu-open", ok=False, hint=shown.get("hint")))
+            if not shown.get("open"):
+                if not opened:
+                    return json.dumps(finish("panel-not-open", ok=False, hint=shown.get("hint")))
+                cleaned = await clean_end_checks(release_held=release_held)
+                return json.dumps(finish("panel-closed", endBeat=beat, cleanEnd=cleaned))
+            opened = True
+            key = (shown.get("speaker") or "", shown.get("line") or "")
+            if key != last_key:
+                last_key = key
+                idle = 0
+                if use_beats and beat_failures < 3:
+                    state = json.loads(await vn_command("vn-state", 3, wait_s=0))
+                    if state.get("ok") and isinstance(state.get("state"), dict):
+                        story = state["state"].get("storyId") or story
+                        beat = state["state"].get("beatId") or beat
+                    else:
+                        beat_failures += 1
+                count += 1
+                if read and (key[0] or key[1]):
+                    lines.append({"beat": beat, "speaker": key[0], "text": key[1]})
+            if target is not None and beat == target:
+                return json.dumps(finish("beat", reached=target))
+            options = entry_choices(shown)
+            if options:
+                return json.dumps(finish("choice", choices=options,
+                                         hint="vn_pick index=N (1-based) picks one; vn_advance continues after"))
+            if shown.get("end"):
+                cleaned = await clean_end_checks(release_held=release_held)
+                return json.dumps(finish("end", endBeat=beat, cleanEnd=cleaned))
+            if time.monotonic() >= deadline:
+                return json.dumps(finish("timeout", ok=False))
+            if steps >= max_steps:
+                return json.dumps(finish("max-steps", ok=False))
+            pressed = await native("VN.overlay", action="forward", retry_on_disconnect=False)
+            if pressed.get("ok"):
+                steps += 1
+                await asyncio.sleep(0.1)
+            elif pressed.get("reason") == "game-menu-open":
+                return json.dumps(finish("menu-open", ok=False, hint="a game menu or message box covers the panel"))
+            else:
+                idle += 1  # Next is disabled while the scene moves or a beat loads
+                if idle > 40:
+                    return json.dumps(finish("stalled", ok=False, lastReason=pressed.get("reason"),
+                                             hint="Next stayed unavailable: vn_read, screenshot, or ostim_end_thread"))
+                await asyncio.sleep(0.4)
+
     @mcp.tool()
     async def ostim_end_thread(timeout_s: float = 12, key: int = 83, force: bool = False) -> str:
         """End the player's running OStim scene and close the OStim VN panel: for a scene that stays up when its

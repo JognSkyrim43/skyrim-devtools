@@ -75,7 +75,9 @@ class SaveTests(unittest.TestCase):
             await h.text("game_start")
             socket = h.sockets[0]
             socket.results["Session.listSaves"] = [[], [{"name": "gc4", "bytes": 1, "mtimeMs": 5}]]
-            socket.results["UI.listMenus"] = [[{"name": "Dialogue Menu", "open": True}], [{"name": "HUD Menu", "open": True}]]
+            # the first listing is the mid-story check
+            socket.results["UI.listMenus"] = [[{"name": "HUD Menu", "open": True}], [{"name": "Dialogue Menu", "open": True}],
+                                              [{"name": "HUD Menu", "open": True}]]
             original = saves.asyncio.sleep
 
             async def fast(_):

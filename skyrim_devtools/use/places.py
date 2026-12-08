@@ -8,6 +8,7 @@ here leads there but the player stands inside, they leave through the exit door 
 
 import asyncio
 import json
+import math
 import time
 from contextlib import suppress
 
@@ -93,13 +94,25 @@ async def take_door(native, manager, door, deadline):
     Returns {ok, via, ...} after the new cell is loaded and playable."""
     before = (await native("Player.state")).get("cell") or {}
     trip = {"door": door}
-    walk = await flows.walk_to_goal(native, manager, {"refID": door, "radius": 90},
-                                    max(5, min(45, deadline - time.monotonic())), activate=True)
+    # Run (a walk across the College courtyard took longer than the old 45 s cap once in five) and spend most of
+    # the time left, keeping 20 s for the load and the teleport fallback.
+    budget = max(8, min(75, deadline - time.monotonic() - 20))
+    walk = await flows.walk_to_goal(native, manager, {"refID": door, "radius": 90}, budget, activate=True, run=True)
     trip["via"] = "walk"
     if not walk.get("ok"):
         trip.update(walkFailed=walk.get("reason"), via="teleport")
-        await native("Player.teleport", refID=door)
-        await flows.wait_near(native, manager, door, 15, radius=400)
+        near = None
+        with suppress(GameError):
+            me, target = await native("Player.state"), await native("Ref.get", refID=door)
+            if me.get("pos") and target.get("pos") and (me.get("cell") or {}).get("formID") == (target.get("cell") or {}).get("formID"):
+                near = math.dist(me["pos"], target["pos"])
+        trip["distanceAfterWalk"] = None if near is None else round(near)
+        if near is None or near > 250:
+            # a timed-out walk that still stands far from the door: step onto it (never across a map)
+            await native("Player.teleport", refID=door)
+            await flows.wait_near(native, manager, door, 15, radius=400)
+        else:
+            trip["via"] = "walk-then-activate"  # close enough: the walk only missed the activation
         with suppress(GameError):
             await native("Ref.activate", refID=door, force=True)
     end = min(deadline, time.monotonic() + 30)
@@ -146,7 +159,7 @@ async def go_to_location_impl(native, manager, name, timeout_s, hops, enter):
                               pos=door.get("pos"), cell=here)
                 return result
             entered = await take_door(native, manager, door["door"], deadline)
-            step["entered"] = {k: entered.get(k) for k in ("ok", "via", "walkFailed", "reason")}
+            step["entered"] = {k: entered.get(k) for k in ("ok", "via", "walkFailed", "distanceAfterWalk", "reason")}
             if not entered["ok"]:
                 result.update(reason=entered["reason"], hint=entered.get("hint"))
                 return result

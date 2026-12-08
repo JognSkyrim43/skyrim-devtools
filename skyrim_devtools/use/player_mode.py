@@ -28,7 +28,7 @@ PLAYER_TOOLS = frozenset("""
     dialogue_start dialogue_state dialogue_select dialogue_wait dialogue_advance dialogue_close
     walk turn_to jump sneak nav_goto nav_status nav_wait nav_cancel hud_text journal_read
     walk_to_quest_marker wait_hours sleep_in_bed fast_travel pass_days safety starter_kit popup_guard note
-    vanilla_advance vn_read vn_pick vn_forward wait_until_hour follow_npc cast_spell
+    vanilla_advance vn_read vn_pick vn_forward vn_advance dialogue_advance_until wait_until_hour follow_npc cast_spell
     cast_when_subtitle attend_lecture
 """.split()) | SETUP_TOOLS
 

@@ -127,11 +127,11 @@ async def start_nav(native, **params):
     return await native("Nav.goto", retry_on_disconnect=False, **params)
 
 
-async def walk_to_goal(native, manager, goal, timeout_s, *, load_epoch=None, route="local", activate=False):
+async def walk_to_goal(native, manager, goal, timeout_s, *, load_epoch=None, route="local", activate=False, run=False):
     """Walk a reference or cell goal through load doors via Nav.goto and cancel on interruption."""
     session = manager.session_id
     deadline = time.monotonic() + timeout_s
-    trip = await start_nav(native, goal=goal, route=route, run=False, onCombat="stop",
+    trip = await start_nav(native, goal=goal, route=route, run=run, onCombat="stop",
                            onDialogue="stop", onMessageBox="stop", onMenu="stop", timeoutS=timeout_s,
                            loadEpoch=load_epoch, activate=True if activate else None)
     status = {}

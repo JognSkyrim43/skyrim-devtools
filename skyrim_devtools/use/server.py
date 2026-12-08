@@ -840,6 +840,28 @@ def build_server(manager, recorder=None, board=None):
         Reports the package, scene, distance, and readiness reason. Leaves the actor where they are."""
         return dumps(await flows.actor_readiness(native, ref_id, timeout_s, max_distance))
 
+    hold_timers = {}
+
+    def schedule_release(ref, seconds):
+        """Release one actor's movement hold after `seconds` (a newer hold on the same actor replaces the timer)."""
+        key = str(ref).replace("0x", "").upper()
+        if old := hold_timers.pop(key, None):
+            old.cancel()
+        session = manager.session_id
+
+        async def release():
+            try:
+                await asyncio.sleep(seconds)
+                if manager.session_id == session and manager.alive:
+                    with contextlib.suppress(GameError, TimeoutError):
+                        await native("Actor.releaseHolds", refIDs=[key], retry_on_disconnect=False)
+            except asyncio.CancelledError:
+                pass
+            finally:
+                if hold_timers.get(key) is asyncio.current_task():
+                    del hold_timers[key]
+        hold_timers[key] = asyncio.get_running_loop().create_task(release())
+
     async def relocate_actor(ref_id, destination_ref_id, timeout_s, tolerance, max_distance,
                              *, hold=None, load_epoch=None):
         near_player = playtest.ref_id(destination_ref_id) == "00000014"
@@ -871,10 +893,22 @@ def build_server(manager, recorder=None, board=None):
 
     @mcp.tool()
     async def actor_relocate(ref_id: str, destination_ref_id: str = "00000014", timeout_s: float = 5,
-                             tolerance: float = 64, max_distance: float | None = None) -> str:
+                             tolerance: float = 64, max_distance: float | None = None,
+                             hold_s: float | None = None) -> str:
         """Move an enabled NPC to a placed reference (defaults to the player). For an offset use a nearby
-        marker as the destination. Wait for the actual cell and position, then report activation readiness."""
-        return dumps(await relocate_actor(ref_id, destination_ref_id, timeout_s, tolerance, max_distance))
+        marker as the destination. Wait for the actual cell and position, then report activation readiness.
+        hold_s (1-900) keeps the NPC where they were put: movement is blocked for hold_s seconds, then they are
+        released on their own (reply: holdS, releaseAt). Without it a relocated NPC walks back to their routine
+        within seconds, so a cast check right after fails. actor_release_holds frees them early; a save load,
+        a new setup or the story end also drops the hold."""
+        if hold_s is not None and not 1 <= hold_s <= 900:
+            raise GameError("hold_s is 1-900 seconds")
+        result = await relocate_actor(ref_id, destination_ref_id, timeout_s, tolerance, max_distance,
+                                      hold=True if hold_s else None)
+        if hold_s and result.get("arrived", True):
+            result.update(holdS=hold_s, held=True)
+            schedule_release(result.get("refID") or ref_id, hold_s)
+        return dumps(result)
 
     @mcp.tool()
     async def actor_release_holds(npcs: list[str] | None = None) -> str:
@@ -890,6 +924,9 @@ def build_server(manager, recorder=None, board=None):
                 if not target:
                     return dumps({"ok": False, "npc": npc, **failure})
                 ids.append(target["refID"])
+        for key in list(hold_timers) if ids is None else [str(i).replace("0x", "").upper() for i in ids]:
+            if timer := hold_timers.pop(key, None):
+                timer.cancel()
         return dumps({"ok": True, **await native("Actor.releaseHolds", refIDs=ids, retry_on_disconnect=False)})
 
     @mcp.tool()
@@ -1146,14 +1183,34 @@ def build_server(manager, recorder=None, board=None):
         return dumps(await native("World.crosshair"))
 
     @mcp.tool()
-    async def quest_get(editor_id: str | None = None, form_id: str | None = None, all_objectives: bool = False) -> str:
+    async def quest_get(editor_id: str | None = None, form_id: str | None = None, all_objectives: bool = False,
+                        quest: str | None = None) -> str:
         """One quest's stage, status and objectives (Quest.get); give editor_id (e.g. MQ101) or form_id (hex).
         `status` is running, completed, failed, stopped (stopped without finishing) or not-started;
         `finished` is true for completed or failed. The raw `completed` flag only
         reflects a script's CompleteQuest and `running` stays true after a quest stops, so assert on `status` or
-        `finished` instead. all_objectives includes finished and hidden ones."""
-        return dumps(await native("Quest.get", editorID=editor_id, formID=form_id,
-                                  allObjectives=True if all_objectives else None))
+        `finished` instead. all_objectives includes finished and hidden ones. `quest` is accepted for either
+        (a hex form id or an editor ID, any letter case: an unknown spelling is looked up with Quest.find)."""
+        if quest:
+            if editor_id is None and form_id is None:
+                if re.fullmatch(r"(0x)?[0-9A-Fa-f]{8}", quest):
+                    form_id = quest
+                else:
+                    editor_id = quest
+        wanted = {"editorID": editor_id, "formID": form_id, "allObjectives": True if all_objectives else None}
+        try:
+            return dumps(await native("Quest.get", **wanted))
+        except GameError as error:
+            if not editor_id or form_id:
+                raise
+            found = await native("Quest.find", text=editor_id, limit=20)
+            items = found.get("quests") if isinstance(found, dict) else found
+            match = next((q.get("editorID") for q in items or [] if isinstance(q, dict)
+                          and str(q.get("editorID", "")).casefold() == editor_id.casefold()), None)
+            if not match or match == editor_id:
+                raise error
+            resolved = await native("Quest.get", **{**wanted, "editorID": match})
+            return dumps({**resolved, "editorIdResolved": match})
 
     @mcp.tool()
     async def quest_find(text: str, limit: int | None = None) -> str:
@@ -1378,6 +1435,8 @@ def build_server(manager, recorder=None, board=None):
         if player.enabled:
             await player.evidence(native, "dialogue-choice", {key: result.get(key) for key in ("speaker", "text", "index")},
                                   screenshot=True)
+        if result.get("called") and result.get("cursor") is not None:
+            manager.dialogue_mark = {"session": manager.session_id, "cursor": result["cursor"]}
         if not result.get("called"):
             return dumps(result)
         speaker = (result.get("speaker") or {}).get("refId")
@@ -1418,6 +1477,71 @@ def build_server(manager, recorder=None, board=None):
         """Skip the line being spoken, like a click during speech (Dialogue.advance). The next line or the
         topic list follows; use dialogue_wait to collect it."""
         return dumps(await native("Dialogue.advance"))
+
+    @mcp.tool()
+    async def dialogue_advance_until(until: str = "choice", skip: bool = True, timeout_s: float = 60,
+                                     max_rounds: int = 80, since: int | None = None) -> str:
+        """Let a conversation chain run and collect every spoken line (subtitle) until it needs an answer or
+        ends, in one call. It stops when topics are selectable (stopped=choice, topics with 0-based index for
+        dialogue_select) or when the conversation closes (stopped=end). until=end is the same (a pick is the only
+        way on); both names match vn_advance. skip=true skips captured audio. Returns lines [{speaker, text}], stopped (choice, end, submenu, timeout, max-rounds),
+        the topics, the status and the cursor (default start: right after the last dialogue_select, so the reply
+        to a pick is included; else from now; pass `since` to override). A line
+        waiting for a click (waitingToAdvance) is advanced. Needs a conversation open or opening: call it right
+        after dialogue_select / dialogue_start, or after a talk_to that left one open."""
+        if until not in ("choice", "end"):
+            raise GameError("until is choice or end")
+        if not 1 <= timeout_s <= 300 or not 1 <= max_rounds <= 500:
+            raise GameError("timeout_s is 1-300, max_rounds 1-500")
+        began = time.monotonic()
+        deadline = began + timeout_s
+        state = await native("Dialogue.state")
+        mark = getattr(manager, "dialogue_mark", None) or {}
+        remembered = mark.get("cursor") if mark.get("session") == manager.session_id else None
+        cursor = since if since is not None else remembered if remembered is not None else state.get("cursor")
+        lines, rounds, stopped, last = [], 0, None, state
+        seen_open = bool(state.get("open")) or state.get("phase") == "npc-speaking"
+        while stopped is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                stopped = "timeout"
+            elif rounds >= max_rounds:
+                stopped = "max-rounds"
+            else:
+                rounds += 1
+                wait = await native("Dialogue.waitIdle", timeoutMs=int(max(100, min(remaining * 1000, 30000))),
+                                    skip=skip, since=cursor)
+                for line in wait.get("lines") or []:
+                    lines.append({"speaker": line.get("speaker"), "text": line.get("text")})
+                cursor = wait.get("cursor", cursor)
+                last = wait
+                status = wait.get("status")
+                seen_open = seen_open or bool(wait.get("open"))
+                if status == "closed":
+                    stopped = "end"
+                elif status == "topics" and wait.get("selectable", True):
+                    stopped = "choice"
+                elif status == "submenu":
+                    stopped = "submenu"
+                elif status == "timeout":
+                    stopped = "timeout"
+                elif status == "idle":
+                    if wait.get("waitingToAdvance"):
+                        with contextlib.suppress(GameError):
+                            await native("Dialogue.advance")
+                    await asyncio.sleep(0.2)
+        topics = [{"index": t.get("index"), "text": t.get("text")} for t in last.get("topics") or []]
+        manager.dialogue_mark = {"session": manager.session_id, "cursor": cursor}
+        out = {"ok": stopped in ("choice", "end", "submenu"), "stopped": stopped, "lines": lines, "rounds": rounds,
+               "status": last.get("status"), "speaker": last.get("speaker"), "topics": topics, "cursor": cursor,
+               "elapsedS": round(time.monotonic() - began, 1)}
+        if stopped == "end":
+            out["conversationClosed"] = True
+        if stopped == "choice":
+            out["hint"] = "dialogue_select index=N picks one; dialogue_advance_until continues after"
+        if stopped == "timeout":
+            out["hint"] = "no topics and no close within timeout_s: dialogue_state shows where it waits"
+        return dumps(out)
 
     @mcp.tool()
     async def dialogue_close() -> str:
