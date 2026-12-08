@@ -137,5 +137,43 @@ class NavResumesAfterCombat(Base):
         self.assertEqual(len(self.called("Nav.goto")), 2)
 
 
+class ToolArgumentCoercion(Base):
+
+    async def test_nav_goto_takes_a_ref_id_string(self):
+        self.methods("Nav.goto")
+        self.socket.results["Nav.goto"] = {"id": 1}
+        await self.tool("nav_goto", goal="0001C19F")
+        self.assertEqual(self.called("Nav.goto")[0]["goal"], {"refID": "0001C19F"})
+        with self.assertRaises(Exception):
+            await self.tool("nav_goto", goal="Riverwood")
+
+    async def test_wait_for_story_takes_bool_int_and_string(self):
+        from skyrim_devtools.use import flows
+        self.assertEqual([flows.story_filter(v) for v in (True, 1, "true", "Intro", False, 0, "false", None, 7)],
+                         ["*", "*", "*", "Intro", None, None, None, None, "7"])
+        # the pydantic layer no longer refuses a bool or an int
+        for value in (True, 1):
+            try:
+                await self.tool("dialogue_select", index=0, wait_for_story=value)
+            except Exception as error:  # no conversation in the fake game: anything but the argument validation
+                self.assertNotIn("validation", str(error).lower())
+
+
+class ConsoleCoc(Base):
+
+    async def test_coc_to_a_bad_cell_id_reports_that_nothing_moved(self):
+        self.methods("Player.state")
+        self.socket.results["Player.state"] = {"pos": [1, 2, 3], "cell": {"formID": "0000ABCD"}}
+        reply = await self.tool("console_batch", commands=["coc NoSuchCell"])
+        self.assertIn("no such cell", reply["results"][0]["note"])
+
+    async def test_coc_that_changes_the_cell_has_no_note(self):
+        self.methods("Player.state")
+        self.socket.results["Player.state"] = [{"pos": [1, 2, 3], "cell": {"formID": "0000ABCD"}},
+                                               {"pos": [9, 9, 9], "cell": {"formID": "00001234"}}]
+        reply = await self.tool("console_batch", commands=["coc WhiterunBanneredMare"])
+        self.assertNotIn("note", reply["results"][0])
+
+
 if __name__ == "__main__":
     unittest.main()

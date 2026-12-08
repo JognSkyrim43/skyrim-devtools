@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from . import flows, playtest, story_driver, story_pending as pending
 from .manager import GameError, input_ready
+from .player_mode import overlay_forward
 
 META = re.compile(r"scene start \(thread (\d+)\): metadata \[([^]]*)\]")
 VERSION = re.compile(r"scene start \(thread (\d+)\): story (\S+) plays its version (\S+)")
@@ -322,13 +323,31 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
             await asyncio.sleep(0.7)
 
     @mcp.tool()
-    async def vn_state(timeout_s: float = 5, wait_s: float = 10) -> str:
+    async def vn_state(timeout_s: float = 5, wait_s: float = 10, wait: bool = False) -> str:
         """Inspect the live OStim VN overlay's story, beat, line, speaker, text, actor emotions and shown choices.
         Waits up to wait_s seconds (hard cap 60) for the overlay to appear (the first seconds of a story
         answer overlay-unavailable) before giving up; with no panel the reply carries storyState (story-ended /
         no-story-started) and storyPending (the booked story's place and hour window from the journal's [VN]
-        objective), so a tester never waits for a panel that is not coming. Requires OStim VN dev commands and access to its info-level log."""
-        return await vn_command("vn-state", timeout_s, wait_s=wait_s)
+        objective), so a tester never waits for a panel that is not coming. Requires OStim VN dev commands and access to its info-level log.
+        wait=true: one call waits (at least 45 s, or wait_s if larger, cap 60) until the story's first node is up (the
+        panel is open and the state names a beat or shows a line), instead of looping vn_state; a refusal other
+        than "no panel yet" returns at once."""
+        if not wait:
+            return await vn_command("vn-state", timeout_s, wait_s=wait_s)
+        budget = max(0.0, min(max(float(wait_s), 45.0), MAX_WAIT_S))
+        began = time.monotonic()
+        while True:
+            left = budget - (time.monotonic() - began)
+            reply = json.loads(await vn_command("vn-state", timeout_s, wait_s=max(left, 0)))
+            state = reply.get("state") if isinstance(reply.get("state"), dict) else {}
+            if reply.get("ok") and (state.get("beatId") or state.get("line") or state.get("text")):
+                reply["nodeUp"] = True
+                return json.dumps(reply)
+            left = budget - (time.monotonic() - began)
+            if left <= 0 or (not reply.get("ok") and reply.get("reason") != "overlay-unavailable"):
+                reply["nodeUp"] = False
+                return json.dumps(reply)
+            await asyncio.sleep(0.7)
 
     @mcp.tool()
     async def vn_next(timeout_s: float = 5, wait_s: float = 8, finish: bool = False) -> str:
@@ -359,12 +378,12 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                                "endChoiceNote": note, "cleanEnd": cleaned, "panelOpen": not cleaned.get("panelClosed"),
                                "speaker": before.get("speaker"), "line": before.get("line")})
         began = time.monotonic()
-        pressed = await native("VN.overlay", action="forward", retry_on_disconnect=False)
+        pressed = await overlay_forward(native)
         while not pressed.get("ok") and time.monotonic() - began < max(timeout_s, 1):
             if pressed.get("reason") == "game-menu-open":
                 break
             await asyncio.sleep(0.4)  # Next is disabled while the scene moves or a beat loads
-            pressed = await native("VN.overlay", action="forward", retry_on_disconnect=False)
+            pressed = await overlay_forward(native)
         await asyncio.sleep(0.25)
         after = await overlay_call(native, 1.5, action="read")
         now = (after.get("speaker") or "", after.get("line") or "")
@@ -477,6 +496,8 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                          since=None, timeout_s=30, wait_for_overlay=True, _tick=None):
         if action not in ("mark", "start", "end"):
             raise GameError("action is mark, start or end")
+        if story == flows.ANY_STORY:
+            story = None  # wait_for_story=true: any story
         if action == "end" and since is None and run_id is None:
             raise GameError("end needs a run_id or a cursor from before the scene started")
         log = getattr(manager.host, "ostim_log_path", None) or manager.config.get("ostimLog")
@@ -572,7 +593,7 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
             panel = await native("VN.overlay", action="read", retry_on_disconnect=False)
             if panel.get("open") and panel.get("end") and panel.get("canForward") and not pressed:
                 pressed = True  # the end beat's last line waits for one more Next to close the story
-                await native("VN.overlay", action="forward", retry_on_disconnect=False)
+                await overlay_forward(native)
                 final_next = True
                 await asyncio.sleep(0.5)
                 continue
@@ -615,7 +636,7 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
             picked = await native("VN.overlay", action="pick", text=closer["text"], retry_on_disconnect=False)
             note = f"picked {closer['text']!r} as a player would" if picked.get("ok") else None
         if note is None:
-            await native("VN.overlay", action="forward", retry_on_disconnect=False)
+            await overlay_forward(native)
             note = f"end choices {[o['text'] for o in options]} left alone; Next pressed to close the panel"
         await asyncio.sleep(0.5)
         return note, await clean_end_checks(release_held=release_held)
@@ -702,7 +723,7 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                 picked = await native("VN.overlay", action="pick", text=closer["text"], retry_on_disconnect=False)
                 note = f"picked {closer['text']!r} as a player would" if picked.get("ok") else None
                 if note is None:
-                    await native("VN.overlay", action="forward", retry_on_disconnect=False)
+                    await overlay_forward(native)
                     note = f"end choices {[o['text'] for o in options]} left alone; Next pressed to close the panel"
                 await asyncio.sleep(0.5)
                 cleaned = await clean_end_checks(release_held=release_held)
@@ -717,7 +738,7 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                 return json.dumps(finish("timeout", ok=False))
             if steps >= max_steps:
                 return json.dumps(finish("max-steps", ok=False))
-            pressed = await native("VN.overlay", action="forward", retry_on_disconnect=False)
+            pressed = await overlay_forward(native)
             if pressed.get("ok"):
                 steps += 1
                 await asyncio.sleep(0.1)
@@ -922,14 +943,16 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
 
     @mcp.tool()
     async def osv_story(story: str | None = None, actor: str | None = None, steps: list[str] | None = None,
-                        until_beat: str | None = None, max_steps: int = 40, timeout_s: float = 60,
+                        until_beat: str | None = None, max_steps: int = 40, timeout_s: float | None = None,
                         choices: list[int | str] | None = None, start_prompt: str | None = None,
                         finish: bool = False) -> str:
         """Start an OStim VN story or drive an active one. actor is an optional placed hex NPC ref.
         steps are explicit "next" or "choose <index>" operations. With choices, drive to the end
         (or until_beat) using the supplied zero-based indexes in order. An empty list drives until
         the first decision or the end. Without choices, until_beat repeats Next and stops at choices.
-        With no story argument, waits (at most timeout_s, default 60) for a dialogue-triggered story to become active; when none does
+        With no story argument it drives the story that is running; when none is, it returns at once with
+        reason no-story-running. To wait for a dialogue-triggered story to become active, pass timeout_s
+        (at most that long; default 60 when start_prompt is given) or start_prompt; when none starts
         the reply has storyState and storyPending (what the booked story waits for: place, hour window). start_prompt
         optionally selects Here or Follow me on the matching story-location prompt as it appears.
         Dismisses tutorials during startup and steps. timeout_s bounds each wait and max_steps
@@ -948,6 +971,9 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
         if len(steps) > 200 or any(not story_driver.STEP.fullmatch(step) or
                                    step.startswith("choose ") and int(step.split()[1]) >= 2**31 for step in steps):
             raise GameError('steps takes up to 200 entries of "next" or "choose <index>"')
+        wait_for_start = story is None and (timeout_s is not None or start_prompt is not None)
+        if timeout_s is None:
+            timeout_s = 60
         if not 1 <= max_steps <= 200 or not 0 < timeout_s <= 120:
             raise GameError("max_steps must be 1 to 200 and timeout_s in (0, 120]")
         if actor is not None and story is None:
@@ -992,11 +1018,11 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                         pass
             else:
                 began = time.monotonic()
-                deadline = began + timeout_s
+                deadline = began + (timeout_s if wait_for_start else 0)
                 selected_prompt = False
                 while True:
                     await tutorial()
-                    playing = await call_osv("playing", timeout_s=max(0, min(3, deadline - time.monotonic())),
+                    playing = await call_osv("playing", timeout_s=max(1 if not wait_for_start else 0, min(3, deadline - time.monotonic())),
                                              load_epoch=epoch)
                     if playing.get("value") or not playing["ok"] or time.monotonic() >= deadline:
                         break
@@ -1015,6 +1041,10 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                 if not playing.get("value"):
                     failed = {**state, "ok": False, "reason": playing.get("reason", "no-active-story"),
                               "waitedS": round(time.monotonic() - began, 1)}
+                    if not wait_for_start and playing["ok"]:
+                        failed.update(reason="no-story-running",
+                                      hint="no story is running; pass timeout_s to wait for a dialogue-triggered one, "
+                                           "or start one with story=")
                     with suppress(Exception):
                         await pending_hint(failed, time.monotonic() - began)
                     return json.dumps(failed)

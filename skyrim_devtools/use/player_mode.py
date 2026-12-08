@@ -49,10 +49,19 @@ KEY_NAMES = set("abcdefghijklmnopqrstuvwxyz0123456789") | {
 }
 
 
+def _goal(goal):
+    try:
+        return flows.goal_dict(goal or {})
+    except GameError:
+        return {}
+
+
 class PlayerMode:
     def __init__(self, recorder, enabled=None):
-        self.enabled = (os.environ.get("SKYRIM_USE_NAIVE", "").strip().casefold() in {"1", "on", "true"}
-                        if enabled is None else enabled)
+        from_env = os.environ.get("SKYRIM_USE_NAIVE", "").strip().casefold() in {"1", "on", "true"}
+        self.enabled = from_env if enabled is None else enabled
+        # a server started with SKYRIM_USE_NAIVE=1 enforces naive mode from launch: it cannot be turned off
+        self.locked = enabled is None and from_env
         self.recorder = recorder
         self.guard = False
         self.kit_used = False
@@ -87,7 +96,7 @@ class PlayerMode:
                 or args.get("on_dialogue") not in (None, "stop", "wait")
                 or args.get("on_message_box") not in (None, "stop", "wait")
                 or args.get("on_menu") not in (None, "stop", "wait")
-                or "questTarget" in (args.get("goal") or {})))
+                or "questTarget" in _goal(args.get("goal"))))
         )
         if blocked:
             raise GameError(f"{name} is unavailable in naive mode (a blind-player run). Use player controls, "
@@ -421,6 +430,30 @@ async def walk_to_marker(native, manager, quest, timeout_s):
 
 AUTO_SETTLE_S = 4.0
 OVERLAY_NOT_YET = {"overlay-closed", "overlay-has-no-cursor", "overlay-unavailable"}
+# Open menus that never cover the OStim VN panel: MagelightFocus is up for the whole story (Magelight UI).
+NON_BLOCKING_MENUS = frozenset({"magelightfocus"})
+
+
+async def menu_blocks_overlay(native):
+    """True when a game menu that really covers the VN panel is open. VN.overlay answers game-menu-open while a
+    non-blocking menu (MagelightFocus) is listed; those are ignored here. If the list cannot be read, it blocks."""
+    try:
+        menus = await native("UI.listMenus")
+    except GameError:
+        return True
+    names = [str(m.get("name", "")) for m in menus if isinstance(m, dict) and m.get("open")]
+    return any(name.casefold() not in NON_BLOCKING_MENUS for name in names)
+
+
+async def overlay_forward(native):
+    """VN.overlay forward; a game-menu-open refusal caused only by a non-blocking menu is retried (a second call
+    goes on), so only a menu that really covers the panel is reported as game-menu-open."""
+    for attempt in range(3):
+        result = await native("VN.overlay", action="forward", retry_on_disconnect=False)
+        if result.get("reason") != "game-menu-open" or await menu_blocks_overlay(native):
+            return result
+        await asyncio.sleep(0.3)
+    return result
 
 
 async def overlay_call(native, wait_s, **params):
@@ -430,6 +463,8 @@ async def overlay_call(native, wait_s, **params):
     began = time.monotonic()
     while True:
         result = await native("VN.overlay", retry_on_disconnect=False, **params)
+        if result.get("reason") == "game-menu-open" and not await menu_blocks_overlay(native):
+            result = {**result, "reason": "overlay-has-no-cursor"}  # only MagelightFocus: not a blocker, retry
         waited = time.monotonic() - began
         pending = (result.get("reason") in OVERLAY_NOT_YET or
                    (params.get("action") == "read" and result.get("open") is False))
@@ -492,7 +527,11 @@ def register(mcp, native, manager, mode, sleep_at_bed):
     async def naive_mode(on: bool | None = None) -> str:
         """Read, enable (on=true) or disable (on=false) naive mode, the blind-player guard that hides developer
         tools. Session setup stays allowed in it: game_profile, load_save, reload, game_save, list_saves. Turning it
-        off is logged in the transcript, so a report can show which steps used developer tools."""
+        off is logged in the transcript, so a report can show which steps used developer tools. A server started with
+        SKYRIM_USE_NAIVE=1 enforces it from launch: on=false is refused there (`locked` in the reply)."""
+        if on is False and mode.locked:
+            raise GameError("naive mode was enforced at launch (SKYRIM_USE_NAIVE=1) and cannot be turned off; "
+                            "restart the server without it for developer tools")
         if on is not None and on != mode.enabled:
             mode.enabled = bool(on)
             await mode.evidence(native, "naive-mode", {"enabled": mode.enabled})
@@ -500,7 +539,7 @@ def register(mcp, native, manager, mode, sleep_at_bed):
                 mode.start_monitor(native, manager)
             elif not mode.guard:
                 await mode.stop_monitor()
-        return output({"enabled": mode.enabled, "transcript": str(mode.transcript)})
+        return output({"enabled": mode.enabled, "locked": mode.locked, "transcript": str(mode.transcript)})
 
     @mcp.tool()
     async def journal_read(settle_ms: int = 0, wait_change: bool = False, max_wait_ms: int = 6000,
@@ -630,7 +669,7 @@ def register(mcp, native, manager, mode, sleep_at_bed):
             mode.kit_used = True
             try:
                 return output(await native("Playtest.starterKit", retry_on_disconnect=False))
-            except GameError as error:
+            except GameError:
                 if error.rpc_code is not None:
                     mode.kit_used = False
                 raise

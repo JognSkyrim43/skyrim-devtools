@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -117,6 +118,14 @@ class PlaytestTools(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(reply["ended"])
         self.assertEqual(reply["choicesUsed"], 2)
         self.assertEqual([step["op"] for step in reply["trail"]], ["next", "choose 2", "next", "choose 1", "next"])
+
+    async def test_no_story_running_answers_at_once_unless_a_wait_is_asked_for(self):
+        self.socket.results["Console.execute"] = {"lines": ["OSVCall: playing: ''"]}
+        began = time.monotonic()
+        reply = json.loads(await self.harness.text("osv_story"))
+        self.assertLess(time.monotonic() - began, 5)
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["reason"], "no-story-running")
 
     async def test_story_stops_before_sending_an_out_of_range_choice(self):
         self.socket.results["Console.execute"] = [

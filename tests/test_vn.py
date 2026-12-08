@@ -77,6 +77,24 @@ class ReplayIsTheEnd(VnAdvance):
         self.assertEqual(reply["stopped"], "choice")
 
 
+class MagelightFocusIsNotAMenu(VnAdvance):
+
+    async def test_forward_refused_by_magelightfocus_alone_goes_on(self):
+        self.methods("UI.listMenus")
+        self.socket.results["UI.listMenus"] = [{"name": "MagelightFocus", "open": True}, {"name": "Journal Menu", "open": False}]
+        self.script([read("One."), read("Two."), read("Q?", choices=["A", "B"])],
+                    forwards=[{"ok": False, "reason": "game-menu-open"}, {"ok": True}])
+        reply = await self.tool("vn_advance", beats=False)
+        self.assertEqual(reply["stopped"], "choice")
+
+    async def test_a_real_menu_still_blocks(self):
+        self.methods("UI.listMenus")
+        self.socket.results["UI.listMenus"] = [{"name": "MagelightFocus", "open": True}, {"name": "InventoryMenu", "open": True}]
+        self.script([read("One.")], forwards=[{"ok": False, "reason": "game-menu-open"}])
+        reply = await self.tool("vn_advance", beats=False)
+        self.assertEqual(reply["stopped"], "menu-open")
+
+
 class VnTools(Base):
 
     async def test_vn_pick_by_index_resolves_text_and_duplicates(self):

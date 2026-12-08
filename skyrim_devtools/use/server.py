@@ -608,6 +608,8 @@ def build_server(manager, recorder=None, board=None):
 
     MOVETO = re.compile(r"\s*moveto\s+(\S+)", re.IGNORECASE)
 
+    COC = re.compile(r"\s*(?:coc|centeroncell)\s+(\S+)", re.IGNORECASE)
+
     async def where_is(who):
         """(position, cell, ref id) of the player, a hex reference or the console selection; None when unknown."""
         try:
@@ -628,6 +630,8 @@ def build_server(manager, recorder=None, board=None):
         """Console.execute that waits out "console not available yet" for wait_s seconds, and checks a moveto:
         returns (result, note). note is None unless moveto left the mover where it was."""
         probe = None
+        coc = COC.match(command)
+        coc_before = await where_is("player") if coc and manager.has_method("Player.state") else None
         if MOVETO.match(command) and manager.has_method("Ref.get"):
             probe = await where_is(target if target != "none" else "player")
         end = time.monotonic() + wait_s
@@ -643,6 +647,16 @@ def build_server(manager, recorder=None, board=None):
                                         "then call again") from error
                     raise
                 await asyncio.sleep(0.5)
+        if coc_before and coc_before[0]:
+            for _ in range(16):  # up to ~8 s: a coc loads the cell; a bad cell id prints nothing and does nothing
+                await asyncio.sleep(0.5)
+                after = await where_is("player")
+                if after and after[0] and (after[1] != coc_before[1] or math.dist(after[0], coc_before[0]) >= 10):
+                    return result, None
+            return result, (f"NOTE: the player is still at the same position in the same cell after {coc.group(1)!r}: "
+                            "no such cell id/editor ID (the console prints nothing for a bad one), or the cell has no "
+                            "interior marker. List ids with nav_places or quest_targets; travel_to_ref / nav_goto "
+                            "{\"cell\": ...} move by reference.")
         if probe is None or not probe[0]:
             return result, None
         await asyncio.sleep(0.5)  # the engine queues MoveTo
@@ -1009,13 +1023,20 @@ def build_server(manager, recorder=None, board=None):
         return dumps(result)
 
     @mcp.tool()
-    async def story_start(story_or_quest: str, move: str = "none", alias: str | None = None,
-                          timeout_s: float = 15) -> str:
+    async def story_start(story_or_quest: str | None = None, move: str = "none", alias: str | None = None,
+                          timeout_s: float = 15, story: str | None = None) -> str:
         """Find a story's configured start NPC or a quest's first objective NPC (falling back to its
         actor aliases). Returns the placed ref ID and current location. Optional alias picks a named
         quest alias. move=player brings the player to the NPC; move=npc brings the NPC to the player.
         If several candidates remain, returns them for inspection. Configure storyStarts entries with
-        refID or quest and optional alias for stories with mod-specific triggers."""
+        refID or quest and optional alias for stories with mod-specific triggers. `story` is an alias of
+        story_or_quest."""
+        if story_or_quest is None:
+            story_or_quest = story
+        elif story is not None and story != story_or_quest:
+            raise GameError("pass story or story_or_quest, not two different values")
+        if not isinstance(story_or_quest, str) or not story_or_quest.strip():
+            raise GameError("story_or_quest (or story) is required")
         if move not in {"none", "player", "npc"}:
             raise GameError("move is none, player or npc")
         catalog = manager.config.get("storyStarts", {})
@@ -1489,7 +1510,7 @@ def build_server(manager, recorder=None, board=None):
     @mcp.tool()
     async def dialogue_select(index: int | None = None, text: str | None = None, wait: bool = False,
                               skip: bool = False, timeout_ms: int | None = None,
-                              wait_for_story: str | None = None, story_version: str | None = None,
+                              wait_for_story: str | bool | int | None = None, story_version: str | None = None,
                               story_timeout_s: float = 30, wait_for_topic_end: bool = False,
                               after_quest: dict | None = None, expect_text: str | None = None,
                               close: bool | None = None, retry_vn: bool = True) -> str:
@@ -1507,9 +1528,10 @@ def build_server(manager, recorder=None, board=None):
         a warning. wait=true collects the reply, skip=true skips captured
         audio. wait_for_topic_end=true waits for the engine to finish this topic, including silent INFOs.
         after_quest={quest, stage?, min_stage?, status?, objectives?} implies a TopicEnd wait and then checks
-        the expected quest change. wait_for_story marks the OStim log before clicking and waits for its scene.
+        the expected quest change. wait_for_story (a story id, or true / 1 for any story) marks the OStim log before clicking and waits for its scene.
         On a compatible DLL, the returned topicTicket can also be passed to dialogue_wait."""
         after_quest = quest_expectations(after_quest)
+        wait_for_story = flows.story_filter(wait_for_story)
         if story_version and not wait_for_story:
             raise GameError("story_version needs wait_for_story")
         wait_for_topic_end = wait_for_topic_end or after_quest is not None
@@ -1604,11 +1626,12 @@ def build_server(manager, recorder=None, board=None):
     @mcp.tool()
     async def dialogue_wait(timeout_ms: int | None = None, skip: bool | None = None, since: int | None = None,
                             topic_ticket: dict | None = None, after_quest: dict | None = None,
-                            wait_for_story: str | None = None, story_version: str | None = None,
+                            wait_for_story: str | bool | int | None = None, story_version: str | None = None,
                             action_timeout_s: float = 30) -> str:
         """Wait until the conversation is ready again. Pass topic_ticket from dialogue_select to also require
         engine TopicEnd for the picked INFO. Then optionally check after_quest={quest, stage?, min_stage?,
         status?, objectives?} or the story from a marked log. skip=true skips captured dialogue audio."""
+        wait_for_story = flows.story_filter(wait_for_story)
         if topic_ticket is not None:
             return dumps(await wait_topic(topic_ticket, timeout_ms, skip, quest_expectations(after_quest),
                                           wait_for_story, story_version, action_timeout_s))
@@ -2088,7 +2111,7 @@ def build_server(manager, recorder=None, board=None):
         return dumps(await native("Nav.places", contains=contains or None, limit=limit))
 
     @mcp.tool()
-    async def nav_goto(goal: dict, mode: str = "input", timeout_s: float | None = None, run: bool | None = None,
+    async def nav_goto(goal: dict | str, mode: str = "input", timeout_s: float | None = None, run: bool | None = None,
                        sprint: bool | None = None, on_combat: str | None = None, on_dialogue: str | None = None,
                        on_message_box: str | None = None, on_menu: str | None = None,
                        invulnerable: bool | None = None, via: list | None = None, route: str | None = None,
@@ -2096,7 +2119,7 @@ def build_server(manager, recorder=None, board=None):
         """Start walking the player to a goal in the background (Nav.goto); returns at once. goal is one of
         {"refID": "0001A2B3"}, {"x":..,"y":..,"z":..}, {"cell": "<editor id>"}, {"place": "Riverwood"} (a
         location name or id from nav_places), {"questTarget": "<quest editor id, id or name>"} (where the compass
-        marker points, see quest_targets; "" takes any running quest) or {"near": "<refID>", "radius": 300}. activate: true
+        marker points, see quest_targets; "" takes any running quest) or {"near": "<refID>", "radius": 300}; a plain placed ref id string means {"refID": ...}. activate: true
         stops within activation reach of a reference goal (90 units unless the goal gives a radius) and activates it
         (open the door, talk to the NPC). Time spent in loading screens does not count against timeout_s. After a
         door into an exterior the trip prefers the long-range route, and the door just used is not taken back.
@@ -2122,6 +2145,7 @@ def build_server(manager, recorder=None, board=None):
         tunes it: {"distance": 40, "windowS": 3, "maxFailures": 3, "totalS": 20, "progressWindowS": 15,
         "progressGain": 100, "doorRepeat": 2, "doorWindowS": 60}, or false to turn it off. replace (default true)
         cancels a navigation that is still running (or left behind by a tool) and starts this one; false refuses."""
+        goal = flows.goal_dict(goal)
         if player.enabled:
             on_dialogue = on_dialogue or "stop"
             on_message_box = on_message_box or "stop"
