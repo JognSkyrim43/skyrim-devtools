@@ -12,6 +12,8 @@ import json
 
 from mcp.server.fastmcp import Image
 
+from .manager import GameError
+
 MIN_FOV = 5.0
 MAX_FOV = 150.0
 SETTLE_SECONDS = 0.35
@@ -52,6 +54,24 @@ def image_result(result, extra=None):
         return [dumps(meta)]
     fmt = "jpeg" if "jp" in str(result.get("format", "png")) else "png"
     return [Image(data=base64.b64decode(data), format=fmt), dumps(meta)]
+
+
+async def vn_overlay_text(manager):
+    """The OStim VN panel as text, for a screenshot (the captured frame never shows web overlays): speaker, line,
+    choices (1-based), end. Always a dict when the DLL has VN.overlay (open=false when no panel), else None."""
+    if not manager.has_method("VN.overlay"):
+        return None
+    try:
+        panel = await manager.call("VN.overlay", action="read", timeout=2.5, retry_on_disconnect=False)
+    except (GameError, TimeoutError) as error:
+        return {"open": None, "reason": "read-failed", "detail": str(error)[:120]}
+    if not isinstance(panel, dict):
+        return None
+    if panel.get("open") is False or panel.get("reason") in ("overlay-closed", "overlay-unavailable"):
+        return {"open": False, **({"reason": panel["reason"]} if panel.get("reason") else {})}
+    options = [c.get("text") if isinstance(c, dict) else c for c in panel.get("choices") or []]
+    return {"open": True, "speaker": panel.get("speaker"), "line": panel.get("line"),
+            "choices": [{"index": i + 1, "text": t} for i, t in enumerate(options)], "end": bool(panel.get("end"))}
 
 
 def register(mcp, native, manager):
@@ -112,6 +132,11 @@ def register(mcp, native, manager):
             if restore_fov is not None:
                 await native("Camera.set", fov=restore_fov)
         extra["crop"] = crop
+        overlay = await vn_overlay_text(manager)
+        if overlay is not None:
+            extra["vnOverlay"] = overlay
+            if overlay.get("open"):
+                extra["note"] = "the image does not show the OStim VN panel; vnOverlay is its text"
         return image_result(result, extra)
 
     @mcp.tool()

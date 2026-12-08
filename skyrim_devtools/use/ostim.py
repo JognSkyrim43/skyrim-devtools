@@ -21,6 +21,8 @@ END = re.compile(r"scene end \(thread (\d+)\)")
 RUN = re.compile(r"ModEvent OSV_ScriptRun(Start|End) \((\{.*\}),\s*(-?\d+(?:\.\d+)?)\)")
 
 
+TERMINAL_CHOICE = re.compile(r"^\W*(replay|play again|finish|finished|close|done|end|the end|leave)\W*$", re.IGNORECASE)
+FINISH_CHOICE = re.compile(r"^\W*(finish|finished|close|done|end|the end|leave)\W*$", re.IGNORECASE)
 COMMAND_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 
 
@@ -437,8 +439,24 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                     not wait_for_overlay or (hit.get("overlayHidden") and (run_id is not None or not tracker.overlay))))
             elapsed = time.monotonic() - began
             if ok or time.monotonic() >= deadline:
-                return json.dumps({"ok": bool(ok), "reason": None if ok else "timeout",
-                                   "state": hit, "waitedMs": round(elapsed * 1000)})
+                reply = {"ok": bool(ok), "reason": None if ok else "timeout", "state": hit,
+                         "waitedMs": round(elapsed * 1000)}
+                if not ok:
+                    reply["timedOut"] = True
+                    reply["waitedFor"] = {"action": action, "story": story, "version": version, "runId": run_id,
+                                          "threadId": thread_id, "sinceCursor": since is not None}
+                    reply["state"] = hit
+                    if hit is None:
+                        reply["message"] = f"timeout after {elapsed:.0f} s: no scene matching the request has appeared in the log since the cursor"
+                    else:
+                        shown = ("ended" if hit.get("threadEnded") else "superseded" if hit.get("superseded")
+                                 else "running" if hit.get("overlayShown") else "running, VN overlay not shown")
+                        reply["message"] = (f"timeout after {elapsed:.0f} s: waiting for action={action}, the newest matching "
+                                            f"scene is thread {hit.get('thread')} ({hit.get('scene')}), {shown}")
+                        if action == "start" and since is None:
+                            reply["message"] += "; no `since` cursor given, so this may be an earlier run (ostim_wait action=mark first)"
+                            reply["mayBeEarlierRun"] = True
+                return json.dumps(reply)
             if _tick and time.monotonic() >= next_tick:
                 await _tick()
                 next_tick = time.monotonic() + 0.75
@@ -571,6 +589,19 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
             if target is not None and beat == target:
                 return json.dumps(finish("beat", reached=target))
             options = entry_choices(shown)
+            if options and all(TERMINAL_CHOICE.match(o["text"] or "") for o in options):
+                # the lone Replay/Finish button OStim VN shows at every story end: a player closes it, so this is the end
+                closer = next((o for o in options if FINISH_CHOICE.match(o["text"] or "")), None)
+                note = None
+                if closer is not None:
+                    picked = await native("VN.overlay", action="pick", text=closer["text"], retry_on_disconnect=False)
+                    note = f"picked {closer['text']!r} as a player would" if picked.get("ok") else None
+                if note is None:  # only Replay: Next closes the panel
+                    await native("VN.overlay", action="forward", retry_on_disconnect=False)
+                    note = f"end choices {[o['text'] for o in options]} left alone; Next pressed to close the panel"
+                await asyncio.sleep(0.5)
+                cleaned = await clean_end_checks(release_held=release_held)
+                return json.dumps(finish("end", endBeat=beat, cleanEnd=cleaned, endChoiceNote=note))
             if options:
                 return json.dumps(finish("choice", choices=options,
                                          hint="vn_pick index=N (1-based) picks one; vn_advance continues after"))

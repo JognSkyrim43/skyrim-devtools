@@ -86,6 +86,10 @@ def perf_verdict(stats, hitches, seconds):
     return result
 
 
+FAREWELL = re.compile(r"^\W*(goodbye|bye|farewell|leave|never ?mind|exit|end conversation|that'?s all|i have to go|"
+                      r"see you|later|back)\b", re.IGNORECASE)
+
+
 def dumps(value):
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
@@ -1431,12 +1435,18 @@ def build_server(manager, recorder=None, board=None):
             raise GameError("timeout_ms must be in 100?120000")
         cursor = json.loads(await ostim_wait("mark"))["cursor"] if wait_for_story else None
         event_cursor = manager.event_total
+        before_cursor = None
+        with contextlib.suppress(GameError, TimeoutError):
+            before_cursor = (await native("Dialogue.state", retry_on_disconnect=False)).get("cursor")
         result = await native("Dialogue.select", index=index, text=text, retry_on_disconnect=False)
         if player.enabled:
             await player.evidence(native, "dialogue-choice", {key: result.get(key) for key in ("speaker", "text", "index")},
                                   screenshot=True)
-        if result.get("called") and result.get("cursor") is not None:
-            manager.dialogue_mark = {"session": manager.session_id, "cursor": result["cursor"]}
+        if result.get("called"):
+            # the reply is every line after the cursor taken BEFORE the click (the DLL's own cursor may already be past it)
+            mark_cursor = before_cursor if before_cursor is not None else result.get("cursor")
+            if mark_cursor is not None:
+                manager.dialogue_mark = {"session": manager.session_id, "cursor": mark_cursor}
         if not result.get("called"):
             return dumps(result)
         speaker = (result.get("speaker") or {}).get("refId")
@@ -1480,7 +1490,8 @@ def build_server(manager, recorder=None, board=None):
 
     @mcp.tool()
     async def dialogue_advance_until(until: str = "choice", skip: bool = True, timeout_s: float = 60,
-                                     max_rounds: int = 80, since: int | None = None) -> str:
+                                     max_rounds: int = 80, since: int | None = None, until_topic: str | None = None,
+                                     max_picks: int = 6) -> str:
         """Let a conversation chain run and collect every spoken line (subtitle) until it needs an answer or
         ends, in one call. It stops when topics are selectable (stopped=choice, topics with 0-based index for
         dialogue_select) or when the conversation closes (stopped=end). until=end is the same (a pick is the only
@@ -1488,11 +1499,17 @@ def build_server(manager, recorder=None, board=None):
         the topics, the status and the cursor (default start: right after the last dialogue_select, so the reply
         to a pick is included; else from now; pass `since` to override). A line
         waiting for a click (waitingToAdvance) is advanced. Needs a conversation open or opening: call it right
-        after dialogue_select / dialogue_start, or after a talk_to that left one open."""
+        after dialogue_select / dialogue_start, or after a talk_to that left one open. until_topic="[VN]"
+        (case-insensitive substring) is for greeting chains that hide a topic behind a few answers: whenever it stops
+        at topics and none matches, it picks the first topic that is not a farewell (Goodbye, Bye, Farewell, Leave,
+        Nevermind, ...) and keeps going, up to max_picks times (1-12); the picks are listed in `picks`. It stops at
+        the matching topic (`matched` = its 0-based index)."""
         if until not in ("choice", "end"):
             raise GameError("until is choice or end")
-        if not 1 <= timeout_s <= 300 or not 1 <= max_rounds <= 500:
-            raise GameError("timeout_s is 1-300, max_rounds 1-500")
+        if not 1 <= timeout_s <= 300 or not 1 <= max_rounds <= 500 or not 1 <= max_picks <= 12:
+            raise GameError("timeout_s is 1-300, max_rounds 1-500, max_picks 1-12")
+        wanted_topic = until_topic.casefold().strip() if until_topic else None
+        picks, matched = [], None
         began = time.monotonic()
         deadline = began + timeout_s
         state = await native("Dialogue.state")
@@ -1521,6 +1538,18 @@ def build_server(manager, recorder=None, board=None):
                     stopped = "end"
                 elif status == "topics" and wait.get("selectable", True):
                     stopped = "choice"
+                    if wanted_topic:
+                        shown = wait.get("topics") or []
+                        hit = next((t for t in shown if wanted_topic in str(t.get("text") or "").casefold()), None)
+                        if hit is not None:
+                            matched = hit.get("index")
+                        else:
+                            step = next((t for t in shown if not FAREWELL.match(str(t.get("text") or ""))), None)
+                            if step is not None and len(picks) < max_picks:
+                                await native("Dialogue.select", index=step.get("index"), retry_on_disconnect=False)
+                                picks.append(step.get("text"))
+                                stopped = None
+                                await asyncio.sleep(0.2)
                 elif status == "submenu":
                     stopped = "submenu"
                 elif status == "timeout":
@@ -1531,10 +1560,28 @@ def build_server(manager, recorder=None, board=None):
                             await native("Dialogue.advance")
                     await asyncio.sleep(0.2)
         topics = [{"index": t.get("index"), "text": t.get("text")} for t in last.get("topics") or []]
+        reply_note = None
+        if not lines:
+            # nothing collected after the cursor: the reply may already have been consumed; show the last spoken line
+            with contextlib.suppress(GameError, TimeoutError):
+                final = await native("Dialogue.state")
+                spoken = final.get("lastLine")
+                if isinstance(spoken, dict) and (spoken.get("text") or spoken.get("line")):
+                    speaker = spoken.get("speaker")
+                    lines.append({"speaker": speaker.get("name") if isinstance(speaker, dict) else speaker,
+                                  "text": spoken.get("text") or spoken.get("line"), "role": spoken.get("role"),
+                                  "fromState": True})
+                    reply_note = "no new subtitles after the cursor; the line is the last one dialogue_state reports"
         manager.dialogue_mark = {"session": manager.session_id, "cursor": cursor}
         out = {"ok": stopped in ("choice", "end", "submenu"), "stopped": stopped, "lines": lines, "rounds": rounds,
                "status": last.get("status"), "speaker": last.get("speaker"), "topics": topics, "cursor": cursor,
                "elapsedS": round(time.monotonic() - began, 1)}
+        if wanted_topic:
+            out.update(picks=picks, matched=matched)
+            if matched is None and stopped == "choice":
+                out["hint"] = f"no topic matching {until_topic!r} after {len(picks)} picks: check the topics, or raise max_picks"
+        if reply_note:
+            out["note"] = reply_note
         if stopped == "end":
             out["conversationClosed"] = True
         if stopped == "choice":
@@ -1671,12 +1718,12 @@ def build_server(manager, recorder=None, board=None):
         if parts is None:
             return [dumps(result)]
         meta = {k: v for k, v in result.items() if k not in {"data", "image", "base64", "png", "jpeg"}}
-        if overlay_text and manager.has_method("VN.overlay"):
-            with contextlib.suppress(GameError, TimeoutError):
-                overlay = await manager.call("VN.overlay", action="read", timeout=2.5, retry_on_disconnect=False)
-                if isinstance(overlay, dict) and overlay.get("ok", True) and not overlay.get("reason"):
-                    meta["vnOverlay"] = overlay
-                    meta["note"] = "the image does not show the OStim VN panel; vnOverlay is its text"
+        if overlay_text:
+            overlay = await perception.vn_overlay_text(manager)
+            if overlay is not None:
+                meta["vnOverlay"] = overlay
+                if overlay.get("open"):
+                    meta["note"] = "the image does not show the OStim VN panel; vnOverlay is its text (speaker, line, choices)"
         board.observe_screenshot(meta)
         return [Image(data=parts[0], format=parts[1]), dumps(meta)]
 

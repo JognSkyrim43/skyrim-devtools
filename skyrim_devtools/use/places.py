@@ -17,6 +17,25 @@ from .manager import GameError, input_ready
 
 MAX_SCAN = 120
 
+# Well-known vanilla interiors and the town whose exterior holds their door (go_to_location uses it when no door
+# here leads there). Unlisted places: pass area="<town>" or name "<interior> in <town>".
+INTERIOR_TOWNS = {
+    "frozen hearth": "Winterhold", "jarl's longhouse winterhold": "Winterhold", "birna's oddments": "Winterhold",
+    "candlehearth hall": "Windhelm", "palace of the kings": "Windhelm", "the bannered mare": "Whiterun",
+    "bannered mare": "Whiterun", "dragonsreach": "Whiterun", "jorrvaskr": "Whiterun", "breezehome": "Whiterun",
+    "the drunken huntsman": "Whiterun", "warmaiden's": "Whiterun", "arcadia's cauldron": "Whiterun",
+    "the bee and barb": "Riften", "bee and barb": "Riften", "ragged flagon": "Riften", "mistveil keep": "Riften",
+    "the winking skeever": "Solitude", "winking skeever": "Solitude", "blue palace": "Solitude",
+    "bards college": "Solitude", "radiant raiment": "Solitude",
+    "silver-blood inn": "Markarth", "understone keep": "Markarth", "temple of dibella": "Markarth",
+    "dead man's drink": "Falkreath", "jarl's longhouse falkreath": "Falkreath", "windpeak inn": "Dawnstar",
+    "braidwood inn": "Falkreath", "moorside inn": "Morthal", "thaumaturgist's hut": "Morthal",
+    "sleeping giant inn": "Riverwood", "alvor and sabjorn's house": "Riverwood", "the sleeping giant inn": "Riverwood",
+    "the vilemyr inn": "Ivarstead", "vilemyr inn": "Ivarstead", "the retching netch": "Windhelm",
+    "four shields tavern": "Dragon Bridge", "the frostfruit inn": "Rorikstead", "frostfruit inn": "Rorikstead",
+    "northwatch keep": "Solitude", "hall of the dead": "Whiterun", "the temple of kynareth": "Whiterun",
+}
+
 
 def dumps(value):
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
@@ -84,6 +103,12 @@ def summarize(doors, limit=12):
              "interior": d["dest"].get("interior"), "distance": d.get("distance")} for d in doors[:limit]]
 
 
+def name_in_area(cell, area):
+    """True when the player's current cell is already the area's (name or editor ID carries the town)."""
+    area = (area or "").casefold()
+    return bool(cell) and bool(area) and area in (str(cell.get("name") or "") + " " + str(cell.get("editorID") or "")).casefold()
+
+
 def cell_matches(wanted, cell):
     wanted = wanted.casefold().strip()
     return bool(cell) and wanted in {str(cell.get("name") or "").casefold(), str(cell.get("editorID") or "").casefold()}
@@ -137,12 +162,46 @@ async def take_door(native, manager, door, deadline):
             "hint": "the door did not load a new cell (locked? an open menu or message box?): check snapshot"}
 
 
-async def go_to_location_impl(native, manager, name, timeout_s, hops, enter):
+def split_area(name, area=None):
+    """('Frozen Hearth in Winterhold') -> ('Frozen Hearth', 'Winterhold'); an explicit area wins; else the table."""
+    if area:
+        return name, area
+    head, sep, tail = name.rpartition(" in ")
+    if sep and head.strip() and tail.strip():
+        return head.strip(), tail.strip()
+    key = name.casefold().strip()
+    town = INTERIOR_TOWNS.get(key) or next((t for k, t in INTERIOR_TOWNS.items() if k in key or key in k), None) \
+        if len(key) >= 5 else None
+    return name, town
+
+
+async def go_to_area(native, manager, area, deadline):
+    """Walk the player to a town's map marker (Nav.goto place), leaving a building through its exit first (Nav does
+    that, one door hop). Returns {ok, ...}. Never teleports."""
+    found = await native("Nav.places", contains=area, limit=10)
+    places = found.get("places") or []
+    if not places:  # Nav.places matches case-sensitively
+        places = (await native("Nav.places", contains=area.title(), limit=10)).get("places") or []
+    place = next((p for p in places if str(p.get("name") or "").casefold() == area.casefold()), places[0] if places else None)
+    if place is None:
+        return {"ok": False, "reason": "area-not-found", "area": area,
+                "hint": f"no map marker named like {area!r}: nav_places lists them"}
+    budget = max(15, min(240, deadline - time.monotonic() - 25))
+    walk = await flows.walk_to_goal(native, manager, {"place": place.get("location") or place["name"]}, budget, run=True)
+    if not walk.get("ok"):
+        return {"ok": False, "reason": "area-walk-failed", "area": place.get("name"), "walk": walk.get("reason"),
+                "hint": f"nav_goto goal={{\"place\": \"{place.get('name')}\"}} yourself, then call go_to_location again"}
+    return {"ok": True, "area": place.get("name"), "elapsedS": round(budget, 1)}
+
+
+async def go_to_location_impl(native, manager, name, timeout_s, hops, enter, area=None):
     deadline = time.monotonic() + timeout_s
     result = {"ok": False, "name": name, "steps": []}
     me = await native("Player.state")
     if cell_matches(name, me.get("cell")):
         return {**result, "ok": True, "reason": "already-there", "cell": me.get("cell")}
+    name, area = split_area(name, area)
+    routed = False
     for hop in range(hops):
         if time.monotonic() >= deadline:
             result["reason"] = "timeout"
@@ -168,6 +227,17 @@ async def go_to_location_impl(native, manager, name, timeout_s, hops, enter):
             if not cell_matches(name, cell):
                 result["note"] = f"arrived in {cell.get('name') or cell.get('editorID')!r}, a close match for {name!r}"
             return result
+        if area and not routed and enter and not name_in_area(here, area):
+            # the place is in another town: walk to that town's exterior first, then look for the door there
+            routed = True
+            deadline = max(deadline, time.monotonic() + 150)  # a town-to-town walk needs more than the default 90 s
+            step["routeThrough"] = area
+            moved = await go_to_area(native, manager, area, deadline)
+            step["areaTrip"] = {k: v for k, v in moved.items() if k != "hint"}
+            if not moved["ok"]:
+                result.update(reason=moved["reason"], hint=moved.get("hint"))
+                return result
+            continue
         # nothing here leads there: from inside a building, leave by the exit door and look again
         exits = [d for d in doors if d["dest"].get("interior") is False]
         if not here.get("interior") or not exits:
@@ -206,13 +276,19 @@ def register(mcp, native, manager):
         return dumps(out)
 
     @mcp.tool()
-    async def go_to_location(name: str, timeout_s: float = 90, hops: int = 3, enter: bool = True) -> str:
+    async def go_to_location(name: str, timeout_s: float = 90, hops: int = 3, enter: bool = True,
+                             area: str | None = None) -> str:
         """Go to a named place through doors: resolves `name` (an interior such as "Hall of Attainment", a cell
         editor ID or a location name) to the load door near the player that leads there, walks to it (teleports
         onto a door the walk cannot reach), activates it and waits for the new cell to be playable. When no door
         here leads there and the player is inside a building, it leaves by the exit door and looks again (up to
         `hops`). enter=false only reports the door. Fails within timeout_s (1-300) with the step it got stuck
-        on, the doors it saw and the next thing to try. Never teleports across the map."""
+        on, the doors it saw and the next thing to try. Never teleports across the map.
+        An interior in ANOTHER town (Frozen Hearth is in Winterhold): when no door within reach leads there,
+        it walks to that town through the exterior (Nav.goto place, from a building via its exit), then finds the
+        door there. The town comes from area="Winterhold", from a name like "Frozen Hearth in Winterhold" or from
+        a built-in list of well-known vanilla inns and palaces; unknown place elsewhere: pass area. The
+        budget is extended to at least 150 s from the moment the walk starts."""
         if not 1 <= timeout_s <= 300 or not 1 <= hops <= 5:
             raise GameError("timeout_s is 1-300 and hops 1-5")
-        return dumps(await go_to_location_impl(native, manager, name, timeout_s, hops, enter))
+        return dumps(await go_to_location_impl(native, manager, name, timeout_s, hops, enter, area))

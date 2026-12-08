@@ -659,7 +659,7 @@ class UseTests(unittest.TestCase):
             socket = h.sockets[0]
             socket.results["Dialogue.select"] = {"called": True, "text": "Rumors?", "cursor": 7}
             socket.results["Dialogue.waitIdle"] = {"status": "topics", "lines": [{"seq": 8, "text": "Dragons."}]}
-            states = [{"open": True, "phase": "topics", "cursor": 7}] * 2 + [{"open": True, "phase": "speaking", "cursor": 8}]
+            states = [{"open": True, "phase": "topics", "cursor": 7}] * 3 + [{"open": True, "phase": "speaking", "cursor": 8}]
             order = []
             call = h.manager.call
 
@@ -671,7 +671,7 @@ class UseTests(unittest.TestCase):
             h.manager.call = fake
             result = json.loads(await h.text("dialogue_select", text="rumors", wait=True, skip=True))
             self.assertEqual(result["dialogue"]["lines"], [{"seq": 8, "text": "Dragons."}])
-            self.assertEqual(order, ["Dialogue.select", "Dialogue.state", "Dialogue.state", "Dialogue.state",
+            self.assertEqual(order, ["Dialogue.state", "Dialogue.select", "Dialogue.state", "Dialogue.state", "Dialogue.state",
                                      "Dialogue.waitIdle"])
             h.manager.call = call
             await h.text("game_stop")
@@ -1154,7 +1154,7 @@ class UseTests(unittest.TestCase):
                                                 "data": base64.b64encode(b"\x89PNG-fake").decode()}
             content = await h.tool("screen_capture", ref_id="000AA8CB", zoom=4)
             self.assertEqual(content[0].type, "image")
-            methods = [c[0] for c in socket.calls]
+            methods = [c[0] for c in socket.calls if c[0] != "VN.overlay"]
             self.assertEqual(methods[-6:], ["Camera.lookAt", "Camera.state", "Camera.set", "Screen.project",
                                             "Screen.capture", "Camera.set"])
             fovs = [c[1]["fov"] for c in socket.calls if c[0] == "Camera.set"]
