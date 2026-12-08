@@ -177,7 +177,7 @@ class Lecture(Base):
         self.socket.results["UI.hudHistory"] = {"cursor": 1, "entries": []}
         with patch.object(lecture, "ensure_foreground", _fg), patch.object(lecture.flows, "reply_after_select",
                                                                              _noop):
-            reply = await self.tool("attend_lecture", timeout_s=10)
+            reply = await self.tool("attend_lecture", timeout_s=10, lecture_wait_s=0)
         self.assertEqual(self.called("Dialogue.select")[0], {"text": "I don't know any Ward spells."})
         self.assertEqual(reply["conversation"], ["I don't know any Ward spells."])
         self.assertEqual(reply["reason"], "subtitle-not-seen")
@@ -188,7 +188,7 @@ class Lecture(Base):
         self.socket.results["Dialogue.state"] = {"open": False}
         self.socket.results["Player.spells"] = {"spells": []}
         with patch.object(lecture.flows, "open_dialogue", _closed):
-            reply = await self.tool("attend_lecture", timeout_s=10)
+            reply = await self.tool("attend_lecture", timeout_s=10, lecture_wait_s=0, allow_console_spell=False)
         self.assertEqual(reply["reason"], "conversation-did-not-open")
         self.assertEqual(reply["stuckAt"], "conversation")
 

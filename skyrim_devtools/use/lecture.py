@@ -33,13 +33,46 @@ DEBATE_SCENE = "debate|argu|bicker|quarrel"
 LECTURE_SCENE = "lectur|lesson|class|teach|ward"
 
 
+# Runtime scenes carry no editor ID (sceneInfo.editorID is null), so MG01's scenes are known by form ID
+# (Skyrim.esm, read with housecarl): classroom = Tolfdir's lecture, ward = "cast the ward spell", post = after it.
+MG01_SCENES = {"000206C5": "MG01ClassroomScene", "0009152B": "MG01WardScene", "000E0C65": "MG01WardGetInPlace",
+               "0009152F": "MG01WardPostScene", "0002002F": "MG01TourScene"}
+LECTURE_FORMS = ("000206C5", "0009152B", "000E0C65", "0009152F")
+WARD_SCENE = "0009152B"
+LESSER_WARD = "00013018"          # WardLesser (right hand); the console add for a Tolfdir that will not talk
+SPELL_FORMS = {"lesser ward": LESSER_WARD}
+
+
+def scene_form(info):
+    """The scene's 8-hex form ID, upper case ("0009152B"), or ""."""
+    raw = str((info or {}).get("formID") or "").upper().replace("0X", "")
+    return raw.zfill(8)[-8:] if raw else ""
+
+
+def scene_name(info):
+    """Editor ID, else the known MG01 scene name for its form ID, else the form ID. Pure, for tests."""
+    return (info or {}).get("editorID") or MG01_SCENES.get(scene_form(info)[-8:]) or scene_form(info) or None
+
+
+def is_lecture_info(info):
+    """True for the scene that IS the lecture step: editor ID matching LECTURE_SCENE, one of MG01's classroom / ward
+    scenes by form ID, or any other scene of quest MG01 while it is the lecture. Pure, for tests."""
+    if not info:
+        return False
+    if re.search(LECTURE_SCENE, str(info.get("editorID") or ""), re.IGNORECASE):
+        return True
+    if scene_form(info) in LECTURE_FORMS:
+        return True
+    return str(info.get("questEditorID") or "").casefold() == "mg01" and scene_form(info) != "0002002F"
+
+
 def blocking_scene(infos, pattern):
     """The first running scene (a Dialogue.ready sceneInfo) whose editor ID matches `pattern`, or any running scene
     when pattern is "any"; None when no such scene runs. Pure, for tests."""
     for info in infos:
         if not info or info.get("playing") is False:
             continue
-        name = str(info.get("editorID") or info.get("formID") or "")
+        name = f"{scene_name(info) or ''} {info.get('questEditorID') or ''} {info.get('formID') or ''}"
         if pattern == "any" or re.search(pattern, name, re.IGNORECASE):
             return info
     return None
@@ -68,19 +101,38 @@ async def wait_for_scene_end(native, manager, tolfdir, pattern, max_s, poll_s=3.
     seen = []
     while True:
         infos = await scene_infos(native, tolfdir)
-        lecture_now = blocking_scene(infos, LECTURE_SCENE)
+        lecture_now = next((i for i in infos if is_lecture_info(i) and i.get("playing") is not False), None)
         # never wait on the lecture scene itself; once it runs, the lecture step is up and nothing else gates it
-        others = [i for i in infos if i is not lecture_now and not re.search(LECTURE_SCENE, str(i.get("editorID") or ""), re.IGNORECASE)]
+        others = [i for i in infos if not is_lecture_info(i)]
         hit = None if lecture_now is not None else blocking_scene(others, pattern)
         if hit is None:
             return {"waitedS": round(time.monotonic() - began, 1), "scenes": seen, "ended": True,
-                    "lectureScene": lecture_now.get("editorID") if lecture_now else None,
-                    "otherScenes": [i.get("editorID") for i in infos]}
-        name = hit.get("editorID") or hit.get("formID")
+                    "lectureScene": scene_name(lecture_now) if lecture_now else None,
+                    "otherScenes": [scene_name(i) for i in infos]}
+        name = scene_name(hit)
         if name not in seen:
             seen.append(name)
         if time.monotonic() - began >= max_s:
             return {"waitedS": round(time.monotonic() - began, 1), "scenes": seen, "ended": False}
+        await asyncio.sleep(poll_s)
+
+
+async def wait_for_lecture(native, tolfdir, max_s, poll_s=2.0):
+    """Wait (bounded) until one of MG01's lecture scenes holds Tolfdir or the students, or MG01 is done. Returns
+    {found, scene, phase, waitedS, stage}; phase is "classroom" (the lecture), "ward" (cast now), "ward-post" or
+    "get-in-place"; found False when max_s ran out (not an error: the cue wait still decides)."""
+    began = time.monotonic()
+    names = {"000206C5": "classroom", "0009152B": "ward", "0009152F": "ward-post", "000E0C65": "get-in-place"}
+    while True:
+        infos = await scene_infos(native, tolfdir)
+        hit = next((i for i in infos if is_lecture_info(i) and i.get("playing") is not False), None)
+        stage = await quest_stage(native, "MG01")
+        if hit is not None or (stage is not None and stage >= 200):
+            return {"found": hit is not None, "scene": scene_name(hit), "phase": names.get(scene_form(hit)) if hit else None,
+                    "waitedS": round(time.monotonic() - began, 1), "stage": stage}
+        if time.monotonic() - began >= max_s:
+            return {"found": False, "scene": None, "phase": None, "waitedS": round(time.monotonic() - began, 1),
+                    "stage": stage}
         await asyncio.sleep(poll_s)
 
 
@@ -134,7 +186,10 @@ async def watch_hud(native, manager, cursor, wanted, timeout_s, stage_check=None
 
 
 async def cast_when_subtitle_impl(native, manager, spell, text, hand, hold_s, release_text, release_quest,
-                                  release_stage, stand_at, face, timeout_s, full_magicka, restand=None):
+                                  release_stage, stand_at, face, timeout_s, full_magicka, restand=None,
+                                  cue_fallback=None, cue_fallback_s=None):
+    """cue_fallback: async callable true when the scene is known to be at the cast step even though the cue line was
+    not seen (a line said while the player was walking there); checked after cue_fallback_s seconds."""
     if hand not in HAND_CONTROL:
         raise GameError("hand is right or left")
     snapshot = await manager.call("Events.snapshot")
@@ -143,6 +198,10 @@ async def cast_when_subtitle_impl(native, manager, spell, text, hand, hold_s, re
         raise GameError(f"needs a playable world with no menu open (open: {', '.join(menus) or 'loading'}); close it "
                         "(dialogue_close / close_menu / popup_dismiss) and retry")
     result = {"ok": False, "spell": spell, "waitFor": text, "steps": []}
+    # The cursor is taken now, not after the walk / equip: the cue line may be said while the player is still getting
+    # into place (round H lost it that way and then waited 120 s for a line that had gone by).
+    early = await native("UI.hudHistory", mark=True)
+    cursor = {"seq": early["cursor"]}
     if stand_at:
         spot = hex_ref(stand_at)
         leg = await flows.walk_to_goal(native, manager, {"refID": spot, "radius": 120}, 45)
@@ -172,9 +231,17 @@ async def cast_when_subtitle_impl(native, manager, spell, text, hand, hold_s, re
         raise GameError("Skyrim is not in the foreground, so the cast button would do nothing. Call game_focus "
                         "and retry.")
     await native("Combat.draw", on=True)
-    mark = await native("UI.hudHistory", mark=True)
-    cursor = {"seq": mark["cursor"]}
-    seen = await watch_hud(native, manager, cursor, text, timeout_s, tick=restand)
+    seen = None
+    if cue_fallback and cue_fallback_s and cue_fallback_s < timeout_s:
+        seen = await watch_hud(native, manager, cursor, text, cue_fallback_s, tick=restand)
+        if not seen and await cue_fallback():
+            seen = {"speaker": None, "text": "(cue not seen; the scene is at the cast step, casting)"}
+            result["cueFallback"] = True
+            result["steps"].append(f"cue line not seen after {cue_fallback_s:.0f} s but the scene is at the cast step: casting")
+        elif not seen:
+            seen = await watch_hud(native, manager, cursor, text, max(1.0, timeout_s - cue_fallback_s), tick=restand)
+    else:
+        seen = await watch_hud(native, manager, cursor, text, timeout_s, tick=restand)
     if not seen:
         result.update(reason="subtitle-not-seen", hint=(
             f"no subtitle containing {text!r} appeared within {timeout_s:.0f} s. hud_text shows what was said; the "
@@ -185,15 +252,21 @@ async def cast_when_subtitle_impl(native, manager, spell, text, hand, hold_s, re
     control = HAND_CONTROL[hand]
     release_after = float(hold_s)
     started = time.monotonic()
-    after_mark = await native("UI.hudHistory", mark=True)
-    done_cursor = {"seq": after_mark["cursor"]}
+    done_cursor = {"seq": (await native("UI.hudHistory", mark=True))["cursor"]}
     await native("Input.control", name=control, phase="down", retry_on_disconnect=False)
     try:
         async def stage_ok():
             stage = await quest_stage(native, release_quest)
             return stage if (stage is not None and release_stage is not None and stage >= release_stage) else None
+        async def keep_up():
+            # a concentration ward drains magicka and the scene needs it kept up: refill, stay in place
+            with suppress(GameError):
+                await native("Console.execute", command="player.restoreav magicka 9999", target="none")
+            if restand:
+                with suppress(GameError):
+                    await restand()
         ended = await watch_hud(native, manager, done_cursor, release_text, release_after,
-                                stage_check=stage_ok if release_quest else None)
+                                stage_check=stage_ok if release_quest else None, tick=keep_up, tick_every=8.0)
     finally:
         with suppress(GameError):
             await native("Input.control", name=control, phase="up", retry_on_disconnect=False)
@@ -233,7 +306,8 @@ def register(mcp, native, manager, mode):
     @mcp.tool()
     async def attend_lecture(spell: str = "Lesser Ward", timeout_s: float = 120, topics: list[str] | None = None,
                              stand_at: str = LECTURE_SPOT, face: str = TOLFDIR, hold_s: float = 40,
-                             wait_scene: str = DEBATE_SCENE, scene_wait_s: float = 45) -> str:
+                             wait_scene: str = DEBATE_SCENE, scene_wait_s: float = 45,
+                             lecture_wait_s: float = 30, allow_console_spell: bool = True) -> str:
         """The vanilla College lecture of MG01 (First Lessons) in one call, bounded by timeout_s (default 120,
         10-300): takes the dialogue topics it needs (`topics` in order, else the "I don't know any Ward spells"
         topic that gives the Lesser Ward, else the first topic), opens Tolfdir's conversation itself when the
@@ -249,9 +323,18 @@ def register(mcp, native, manager, mode):
         45; NOT counted in timeout_s) and is not an error when it runs out: the reply's `sceneWait` lists the
         scenes seen, how long it waited and `ended`, and the cast cue wait goes on. Apart from that wait it never waits past
         timeout_s: on failure the reply has `stuckAt` (the step), what it did (`steps`) and a hint. Reply as
-        cast_when_subtitle plus the MG01 stage before and after and the topics taken (`conversation`)."""
-        if not 10 <= timeout_s <= 300 or not 0 <= scene_wait_s <= 600:
-            raise GameError("timeout_s is 10-300 and scene_wait_s 0-600")
+        cast_when_subtitle plus the MG01 stage before and after and the topics taken (`conversation`).
+        Runtime scenes have no editor ID, so the lecture is recognised by its form ID / quest (MG01ClassroomScene
+        000206C5, MG01WardScene 0009152B, MG01WardGetInPlace 000E0C65, MG01WardPostScene 0009152F): it waits up to
+        lecture_wait_s (0-300, default 30, not counted in timeout_s) for one of them, `lectureWait` in the reply.
+        The cue is watched from the moment the call starts (a line said while walking is not lost) and, when
+        it is not seen within 25 s but the ward scene is up or MG01 sits at stage 50, the ward is cast anyway
+        (`cueFallback`). While held, magicka is refilled every 8 s. When Tolfdir's conversation will not open
+        (he is in a scene) and the spell is missing, allow_console_spell adds the Lesser Ward with the console.
+        Reply: ok, `stage` (MG01 after), MG01Before/MG01After, and on failure reason, stuckAt, `scenes` (what
+        holds Tolfdir now) and a hint."""
+        if not 10 <= timeout_s <= 300 or not 0 <= scene_wait_s <= 600 or not 0 <= lecture_wait_s <= 300:
+            raise GameError("timeout_s is 10-300, scene_wait_s 0-600 and lecture_wait_s 0-300")
         async with mode.action:
             began = time.monotonic()
             deadline = began + timeout_s
@@ -289,6 +372,16 @@ def register(mcp, native, manager, mode):
                     steps.append(f"scene {', '.join(map(str, scene_wait['scenes']))} still running after "
                                  f"{scene_wait_s:.0f} s: carrying on, the cue wait decides")
                 deadline = time.monotonic() + timeout_s  # the scene wait is not part of the bounded lecture
+            lecture_wait = None
+            if lecture_wait_s > 0:
+                progress["step"] = "wait-for-lecture"
+                lecture_wait = await wait_for_lecture(native, hex_ref(TOLFDIR), lecture_wait_s)
+                steps.append(f"lecture scene {lecture_wait['scene'] or 'not seen'} after {lecture_wait['waitedS']} s "
+                             f"(MG01 stage {lecture_wait['stage']})")
+                deadline = time.monotonic() + timeout_s
+                if lecture_wait.get("stage") is not None and lecture_wait["stage"] >= 200:
+                    return dumps({"ok": True, "reason": "already-done", "MG01": lecture_wait["stage"],
+                                  "lectureWait": lecture_wait})
             opening = []
             progress["step"] = "conversation"
             for _ in range(10):
@@ -304,6 +397,14 @@ def register(mcp, native, manager, mode):
                     started = await flows.open_dialogue(manager, native, hex_ref(face), allow_scene=True,
                                                         name="Tolfdir")
                     if not started.get("opened"):
+                        form = SPELL_FORMS.get(spell.casefold())
+                        if allow_console_spell and form:
+                            await native("Console.execute", command=f"player.addspell {form}", target="none")
+                            steps.append(f"console: player.addspell {form} (Tolfdir's conversation would not open: "
+                                         f"{started.get('reason')})")
+                            await asyncio.sleep(3.5)  # the spell list shows a new spell ~3 s late
+                            opening.append(None)
+                            break
                         return fail("conversation-did-not-open", (
                             f"the spell {spell!r} is missing and Tolfdir's conversation would not open "
                             f"({started.get('reason')}). Stand in the Hall of the Elements with the lecture running "
@@ -348,9 +449,15 @@ def register(mcp, native, manager, mode):
             with suppress(GameError):
                 await restand()
             progress["step"] = "wait-for-cue"
+            async def at_cast_step():
+                infos = await scene_infos(native, hex_ref(TOLFDIR))
+                if any(scene_form(i) == WARD_SCENE and i.get("playing") is not False for i in infos):
+                    return True
+                return (await quest_stage(native, "MG01")) == 50
+
             result = await cast_when_subtitle_impl(
                 native, manager, spell, DEFAULT_SUBTITLE, "left", hold_s, DEFAULT_RELEASE, "MG01", 200, None, face,
-                left(), True, restand=restand)
+                left(), True, restand=restand, cue_fallback=at_cast_step, cue_fallback_s=25.0)
             if not result.get("ok"):
                 result["stuckAt"] = progress["step"] if result.get("reason") == "subtitle-not-seen" else result.get("step", "cast")
                 result["hint"] = (result.get("hint") or "") + (
@@ -358,6 +465,13 @@ def register(mcp, native, manager, mode):
                     "re-stands every 20 s, so the scene itself may not be running (quest_get MG01, hud_text).")
             if scene_wait:
                 result["sceneWait"] = scene_wait
-            result.update(MG01Before=before, MG01After=await quest_stage(native, "MG01"), conversation=opening,
+            after = await quest_stage(native, "MG01")
+            if lecture_wait:
+                result["lectureWait"] = lecture_wait
+            if not result.get("ok"):
+                with suppress(GameError):
+                    result["scenes"] = [scene_name(i) for i in await scene_infos(native, hex_ref(TOLFDIR))]
+                result["hint"] = (result.get("hint") or "") + f" MG01 is at stage {after}; scenes on Tolfdir now: {result.get('scenes')}."
+            result.update(MG01Before=before, MG01After=after, stage=after, conversation=opening,
                           steps=steps, elapsedS=round(time.monotonic() - began, 1))
             return dumps(result)

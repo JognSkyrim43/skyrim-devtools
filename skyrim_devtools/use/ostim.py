@@ -314,13 +314,17 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
         return await vn_command("vn-state", timeout_s, wait_s=wait_s)
 
     @mcp.tool()
-    async def vn_next(timeout_s: float = 5, wait_s: float = 8) -> str:
+    async def vn_next(timeout_s: float = 5, wait_s: float = 8, finish: bool = False) -> str:
         """Advance one displayed OStim VN story line and return state. Uses vn_advance's mechanism (the plugin's
         panel Next button, VN.overlay forward, which also pages and waits while Next is disabled while a scene
         moves) instead of the console command that could repeat 26 times in one beat without advancing; the
         console command is only the fallback for a plugin without VN.overlay. To read a whole stretch use
         vn_advance (one call, collects lines); vn_next is for single steps. Reply: ok, `advanced`
-        (the line changed), the overlay (speaker, line, choices with 1-based index) and the vn_state."""
+        (the line changed), the overlay (speaker, line, choices with 1-based index) and the vn_state.
+        finish=true: when the line shown is the story's last (end:true, only a Replay / Finish choice, or the end
+        line waiting for one more Next) it goes past it, so the story really completes and its quest stage and flags
+        apply: `finished` true, `cleanEnd` (panelClosed, threadEnded, ...) and `endChoiceNote`. A last line left
+        at Replay applies nothing, which looks like a story that did not update the quest."""
         from .player_mode import overlay_call
         if not manager.has_method("VN.overlay"):
             return await vn_command("vn-next", timeout_s)
@@ -329,6 +333,12 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
             return json.dumps({"ok": False, "reason": before.get("reason") or "panel-not-open", "hint": before.get("hint")})
         was = (before.get("speaker") or "", before.get("line") or "")
         options = [c.get("text") if isinstance(c, dict) else c for c in before.get("choices") or []]
+        if finish and options and all(TERMINAL_CHOICE.match(o or "") for o in options):
+            shown = [{"index": i + 1, "text": o} for i, o in enumerate(options)]
+            note, cleaned = await close_story_end(shown)
+            return json.dumps({"ok": True, "advanced": True, "finished": bool(cleaned.get("panelClosed")), "end": True,
+                               "endChoiceNote": note, "cleanEnd": cleaned, "panelOpen": not cleaned.get("panelClosed"),
+                               "speaker": before.get("speaker"), "line": before.get("line")})
         began = time.monotonic()
         pressed = await native("VN.overlay", action="forward", retry_on_disconnect=False)
         while not pressed.get("ok") and time.monotonic() - began < max(timeout_s, 1):
@@ -344,6 +354,16 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                "choices": [{"index": i + 1, "text": c} for i, c in enumerate(
                    c.get("text") if isinstance(c, dict) else c for c in after.get("choices") or [])],
                "end": bool(after.get("end"))}
+        if finish and out["panelOpen"] and out["choices"] and all(TERMINAL_CHOICE.match(c["text"] or "") for c in out["choices"]):
+            note, cleaned = await close_story_end(out["choices"])
+            out.update(finished=bool(cleaned.get("panelClosed")), endChoiceNote=note, cleanEnd=cleaned,
+                       panelOpen=not cleaned.get("panelClosed"), end=True)
+            return json.dumps(out)
+        if finish and out["panelOpen"] and out["end"] and not out["choices"]:
+            note, cleaned = await close_story_end([])
+            out.update(finished=bool(cleaned.get("panelClosed")), endChoiceNote=note, cleanEnd=cleaned,
+                       panelOpen=not cleaned.get("panelClosed"))
+            return json.dumps(out)
         if not pressed.get("ok"):
             out["reason"] = pressed.get("reason")
             out["hint"] = "Next stayed unavailable (a choice is showing, a scene is moving, or a menu covers the panel): vn_advance handles all of these"
@@ -557,6 +577,21 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
         checks["waitedS"] = round(time.monotonic() - began, 1)
         return checks
 
+    async def close_story_end(options, release_held=True):
+        """The last line of a story shows only Replay / Finish; the story's end (quest stage, flags) applies after one
+        more Next. Pick Finish/Close when there is one, else press Next, then run the clean-end checks.
+        Returns (note, cleanEnd)."""
+        closer = next((o for o in options if FINISH_CHOICE.match(o["text"] or "")), None)
+        note = None
+        if closer is not None:
+            picked = await native("VN.overlay", action="pick", text=closer["text"], retry_on_disconnect=False)
+            note = f"picked {closer['text']!r} as a player would" if picked.get("ok") else None
+        if note is None:
+            await native("VN.overlay", action="forward", retry_on_disconnect=False)
+            note = f"end choices {[o['text'] for o in options]} left alone; Next pressed to close the panel"
+        await asyncio.sleep(0.5)
+        return note, await clean_end_checks(release_held=release_held)
+
     @mcp.tool()
     async def vn_advance(until: str = "choice", read: bool = True, max_steps: int = 400, timeout_s: float = 120,
                          wait_s: float = 6, beats: bool = True, release_held: bool = True) -> str:
@@ -708,6 +743,11 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
         after = {"menus": await ostim_menus(), "vnPanel": await panel()}
         result["after"] = after
         result["ok"] = not after["menus"] and not after["vnPanel"]
+        if after["vnPanel"]:
+            result["vnPanelStillOpen"] = True
+            result["vnPanelNote"] = ("the OStim scene ended but the VN panel is still open: the story's last line waits for "
+                                     "one more Next, and its quest stage / flags apply only then. vn_next finish=true "
+                                     "(or vn_advance until=end) finishes it; ostim_end_thread alone never does")
         if not result["ok"]:
             result["hint"] = ("the scene or panel is still up: check the End key in OStim's MCM (pass key=<code>), "
                               "press Escape (press_key), or reload the save (reload)")
@@ -849,7 +889,8 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
     @mcp.tool()
     async def osv_story(story: str | None = None, actor: str | None = None, steps: list[str] | None = None,
                         until_beat: str | None = None, max_steps: int = 40, timeout_s: float = 90,
-                        choices: list[int | str] | None = None, start_prompt: str | None = None) -> str:
+                        choices: list[int | str] | None = None, start_prompt: str | None = None,
+                        finish: bool = False) -> str:
         """Start an OStim VN story or drive an active one. actor is an optional placed hex NPC ref.
         steps are explicit "next" or "choose <index>" operations. With choices, drive to the end
         (or until_beat) using the supplied zero-based indexes in order. An empty list drives until
@@ -857,7 +898,10 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
         With no story argument, waits for a dialogue-triggered story to become active. start_prompt
         optionally selects Here or Follow me on the matching story-location prompt as it appears.
         Dismisses tutorials during startup and steps. timeout_s bounds each wait and max_steps
-        bounds automatic driving. Returns wait timings, popup actions and the step trail."""
+        bounds automatic driving. Returns wait timings, popup actions and the step trail.
+        finish=true: when the drive reached the story's last line (ended, or the panel shows only Replay / Finish)
+        it goes past it (Finish pick, else one more Next, then the clean-end checks) so the quest stage and flags
+        really apply; reply `finished`, `endChoiceNote`, `cleanEnd`."""
         if choices is not None:
             if steps:
                 raise GameError("choices and explicit steps are separate modes")
@@ -938,6 +982,19 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                 state.update(story=playing.get("story") or playing["value"], version=playing["value"])
             result = await story_driver.drive_story(partial(console_result, load_epoch=epoch), state, steps,
                                                     until_beat, max_steps, timeout_s, choices, tutorial)
+            if finish and manager.has_method("VN.overlay"):
+                with suppress(GameError):
+                    panel = await native("VN.overlay", action="read", retry_on_disconnect=False)
+                    shown = [{"index": i + 1, "text": c.get("text") if isinstance(c, dict) else c}
+                             for i, c in enumerate(panel.get("choices") or [])]
+                    at_end = panel.get("open") and (panel.get("end") or (shown and all(
+                        TERMINAL_CHOICE.match(o["text"] or "") for o in shown)))
+                    if at_end and (not shown or all(TERMINAL_CHOICE.match(o["text"] or "") for o in shown)):
+                        note, cleaned = await close_story_end(shown)
+                        result.update(finished=bool(cleaned.get("panelClosed")), endChoiceNote=note, cleanEnd=cleaned)
+                    elif panel.get("open"):
+                        result["finished"] = False
+                        result["finishNote"] = "the story is not at its last line (choices or more lines are showing): nothing to finish yet"
             if result.get("ended") and manager.has_method("Actor.releaseHolds"):
                 result["released"] = await native("Actor.releaseHolds", loadEpoch=epoch, retry_on_disconnect=False)
             return json.dumps(result)

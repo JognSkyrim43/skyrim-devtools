@@ -99,6 +99,12 @@ def pick_next_topic(shown, picked):
     return next((t for t in fresh if t.get("neverSaid")), fresh[0] if fresh else None)
 
 
+def hour_window_offset(now, target, window_h):
+    """Hours the clock is past `target` when that is under window_h (inside the window), else None. Pure, for tests."""
+    past = (now - target) % 24
+    return past if past < window_h else None
+
+
 def topic_mismatch(shown, index, expect_text):
     """None when the topic at `index` of `shown` holds `expect_text` (case-insensitive); else a refusal dict with the
     current topics. Pure, for tests."""
@@ -480,7 +486,8 @@ def build_server(manager, recorder=None, board=None):
 
     wait_clock = playtest.game_clock(native, manager)
 
-    async def forward_wait(hours=None, until_hour=None, method="auto", timeout_s=120, timescale=1000):
+    async def forward_wait(hours=None, until_hour=None, method="auto", timeout_s=120, timescale=1000,
+                           window_h=None):
         """Forward-only wait: whole hours through Skyrim's own Wait menu (NPC schedules move like in play), the
         remaining minutes by a short timescale burst. Refuses with the open menus named; never rewinds."""
         if (hours is None) == (until_hour is None):
@@ -497,6 +504,13 @@ def build_server(manager, recorder=None, board=None):
                             f"{', '.join(playtest.blocking_menus(snapshot)) or 'loading'}). Close them "
                             "(dialogue_close, close_menu, popup_dismiss) and retry.")
         before = await native("Game.time")
+        if until_hour is not None and window_h:
+            into = hour_window_offset(before["hour"], until_hour, window_h)
+            if into is not None:
+                return {"ok": True, "alreadyInWindow": True, "requestedHours": 0, "advancedHours": 0, "from": before,
+                        "time": before, "steps": [],
+                        "note": f"it is {before['hour']:.2f}, {into:.2f} h past {until_hour}: inside the {window_h:g} h "
+                                "window, nothing waited (next_day=true waits for tomorrow's hour)"}
         duration = hours if hours is not None else (until_hour - before["hour"]) % 24
         target = before["daysPassed"] + duration / 24
         steps = []
@@ -549,10 +563,17 @@ def build_server(manager, recorder=None, board=None):
         return dumps(await forward_wait(hours, until_hour, method, timeout_s, timescale))
 
     @mcp.tool()
-    async def wait_until_hour(hour: float, timeout_s: float = 120) -> str:
-        """Wait forward to the next `hour` (0-24, e.g. 21.5 = 21:30) the way a player would: the Wait menu for
-        whole hours, then a short clock burst for the minutes. Same reply as wait_game_time."""
-        return dumps(await forward_wait(until_hour=hour, timeout_s=timeout_s))
+    async def wait_until_hour(hour: float, timeout_s: float = 120, next_day: bool = False,
+                              window_h: float = 4) -> str:
+        """Wait forward to `hour` (0-24, e.g. 21.5 = 21:30) the way a player would: the Wait menu for whole hours,
+        then a short clock burst for the minutes. When the clock is already at or past `hour` by less than
+        window_h hours (default 4, 0-12; the same evening) it returns at once with alreadyInWindow=true instead
+        of skipping a whole day (a story that opens "after 8 p.m." is open at 21:24). next_day=true always waits
+        for the next time the clock shows `hour`. Same reply as wait_game_time otherwise."""
+        if not 0 <= window_h <= 12:
+            raise GameError("window_h is 0-12")
+        return dumps(await forward_wait(until_hour=hour, timeout_s=timeout_s,
+                                        window_h=None if next_day else window_h))
 
     sleep_at_bed = playtest.bed_sleep(native, manager)
     player_mode.register(mcp, native, manager, player, sleep_at_bed)
