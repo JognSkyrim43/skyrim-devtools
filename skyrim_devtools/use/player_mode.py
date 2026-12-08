@@ -16,7 +16,7 @@ from .timeline import now_ms
 # and none of these reveal anything about the mod under test.
 SETUP_TOOLS = frozenset("""
     game_profile game_launch_plan game_preflight game_hang_dump list_saves load_save reload game_save
-    agent_alerts events_drain test_language suppress_tutorials
+    agent_alerts events_drain test_language suppress_tutorials ostim_end_thread
 """.split())
 
 # An explicit list also keeps newly added developer tools out of blind runs by default.
@@ -29,6 +29,7 @@ PLAYER_TOOLS = frozenset("""
     walk turn_to jump sneak nav_goto nav_status nav_wait nav_cancel hud_text journal_read
     walk_to_quest_marker wait_hours sleep_in_bed fast_travel pass_days safety starter_kit popup_guard note
     vanilla_advance vn_read vn_pick vn_forward wait_until_hour follow_npc cast_spell
+    cast_when_subtitle attend_lecture
 """.split()) | SETUP_TOOLS
 
 CONTROL_NAMES = frozenset("""
@@ -187,7 +188,6 @@ async def use_wait_menu(native, manager, hours, timeout_s):
     session, epoch = manager.session_id, snapshot["loadEpoch"]
     deadline = time.monotonic() + timeout_s
     before = await native("Game.time")
-    await native("Input.control", name="Wait", retry_on_disconnect=False)
 
     async def state():
         result = await native("Sleep.state", retry_on_disconnect=False)
@@ -195,16 +195,40 @@ async def use_wait_menu(native, manager, hours, timeout_s):
             raise GameError("The world changed during wait_hours")
         return result
 
-    opening_deadline = min(deadline, time.monotonic() + 2)
-    while True:
-        menu = await state()
-        if menu["messageBox"] or menu["sleeping"]:
-            return {"ok": False, "reason": "wait-blocked"}
-        if menu["open"]:
+    # The Wait key only works while the window has the foreground, and only where the game allows waiting. Try the
+    # key, then the key after focusing the window, then open the menu directly; say which one worked.
+    attempts = ["control", "focus+control", "openMenu"]
+    opened_by = None
+    for attempt in attempts:
+        if attempt == "focus+control":
+            from .focus import focus_game
+            with suppress(Exception):
+                await focus_game()
+                await asyncio.sleep(0.4)
+        if attempt == "openMenu":
+            with suppress(GameError):
+                await native("UI.openMenu", name="Sleep/Wait Menu", wait=True, retry_on_disconnect=False)
+        else:
+            await native("Input.control", name="Wait", retry_on_disconnect=False)
+        opening_deadline = min(deadline, time.monotonic() + 2)
+        while True:
+            menu = await state()
+            if menu["messageBox"] or menu["sleeping"]:
+                return {"ok": False, "reason": "wait-blocked",
+                        "hint": "a message box is open (e.g. 'you cannot wait here') or you are asleep: popup_dismiss"}
+            if menu["open"]:
+                opened_by = attempt
+                break
+            if time.monotonic() >= opening_deadline:
+                break
+            await asyncio.sleep(0.1)
+        if opened_by:
             break
-        if time.monotonic() >= opening_deadline:
-            return {"ok": False, "reason": "wait-menu-did-not-open"}
-        await asyncio.sleep(0.1)
+    if not opened_by:
+        return {"ok": False, "reason": "wait-menu-did-not-open", "tried": attempts,
+                "hint": "the game refused to open the Wait menu (enemies near, in the air, in a scene or dialogue, "
+                        "or not in play): check snapshot / player_state; wait_game_time method=accelerate runs the "
+                        "clock instead (NPCs then follow their schedules less like a real wait)"}
 
     await asyncio.sleep(0.3)  # The newly opened vanilla menu has an input debounce.
     await native("Sleep.confirm", hours=hours, sleeping=False, loadEpoch=epoch, retry_on_disconnect=False)
@@ -215,7 +239,7 @@ async def use_wait_menu(native, manager, hours, timeout_s):
             elapsed = round((clock["daysPassed"] - before["daysPassed"]) * 24, 4)
             ok = not menu["open"] and elapsed >= hours - 0.05
             return {"ok": ok, "reason": None if ok else "wait-not-completed", "hours": hours,
-                    "advancedHours": elapsed, "time": clock}
+                    "advancedHours": elapsed, "time": clock, "openedBy": opened_by}
         await asyncio.sleep(0.15)
 
 
@@ -272,6 +296,111 @@ async def travel_on_map(native, manager, name, timeout_s):
                 return {"ok": True, "destination": name, "time": await native("Game.time")}
         await asyncio.sleep(0.25)
     return {"ok": False, "reason": "fast-travel-arrival-not-observed"}
+
+
+def marker_ref(target):
+    """The reference the compass points at now (the way to the target, else the target itself)."""
+    return (target or {}).get("tracking") or (target or {}).get("target")
+
+
+async def walk_to_marker(native, manager, quest, timeout_s):
+    """flows.walk_to_goal for the tracked quest marker, with the checks that keep a walk from going through a
+    cliff: other-cell targets go through doors, unreachable targets are refused, a fall is undone."""
+    started = time.monotonic()
+    start = await native("Player.state")
+    hops = []
+    chosen = None
+    for _ in range(3):
+        try:
+            targets = (await native("Quest.targets", quest=quest or None, limit=20)).get("targets", [])
+        except GameError:
+            targets = []
+        tracked = [t for t in targets if t.get("tracked")] or targets
+        chosen = tracked[0] if tracked else None
+        ref = marker_ref(chosen)
+        if not ref or ref.get("sameSpace") is not False:
+            break
+        # The marker is in another cell: walk in (or out) through a door that leads there.
+        cell = {"name": ref.get("cell")}
+        door, scanned = await flows.door_to_cell(native, cell)
+        if not door:
+            return {"ok": False, "reason": "marker-in-another-cell", "marker": ref, "quest": chosen.get("quest"),
+                    "objective": chosen.get("text"), "doorsHere": scanned[:8],
+                    "hint": (f"the marker is in {ref.get('cell')!r}, not in this cell, and no door near you leads there. "
+                             "Go through a door toward it first (nav_nearby kind=door; travel_to_ref <door>), or "
+                             "talk_to / travel_to_npc if the marker is an NPC, then call walk_to_quest_marker again.")}
+        leg = await flows.walk_to_goal(native, manager, {"refID": door, "radius": 90}, min(60, timeout_s), activate=True)
+        hops.append({"door": door, "ok": leg["ok"], "reason": leg.get("reason")})
+        if not leg["ok"]:
+            return {"ok": False, "reason": "door-not-reached", "hops": hops, "navigation": leg.get("navigation"),
+                    "hint": "the door walk failed; nav_status / screenshot show what blocks the way"}
+        await asyncio.sleep(1.0)
+        start = await native("Player.state")
+    ref = marker_ref(chosen)
+    if ref and ref.get("sameSpace") and ref.get("refID") and (ref.get("distance") or 0) < 6000:
+        with suppress(GameError):
+            plan = await native("Nav.plan", refID=ref["refID"])
+            if not plan.get("found") or (not plan.get("complete") and not plan.get("goalOnMesh")):
+                return {"ok": False, "reason": "no-navmesh-path", "marker": ref, "plan": {
+                    k: plan.get(k) for k in ("found", "complete", "goalOnMesh", "note")}, "hops": hops,
+                    "hint": ("the marker is not reachable over the navmesh from here (a cliff, water or a closed "
+                             "area), so walking would wander off. Reach it another way: a door or road, "
+                             "travel_to_npc mode=teleport for an NPC, or travel_to_ref a nearer reference.")}
+    floor = min(start["pos"][2], (ref or {}).get("pos", [0, 0, start["pos"][2]])[2]) - 1200
+    guard = {"fell": False}
+
+    async def watch_fall():
+        while True:
+            await asyncio.sleep(1.0)
+            with suppress(GameError):
+                me = await native("Player.state", retry_on_disconnect=False)
+                if me.get("pos") and me["pos"][2] < floor:
+                    guard["fell"] = True
+                    await flows.clear_nav(native)
+                    return
+
+    watcher = asyncio.create_task(watch_fall())
+    try:
+        result = await flows.walk_to_goal(native, manager, {"questTarget": quest, "trackedOnly": True},
+                                          max(1, timeout_s - (time.monotonic() - started)), route=None)
+    finally:
+        watcher.cancel()
+        with suppress(asyncio.CancelledError):
+            await watcher
+    if guard["fell"]:
+        back = start["pos"]
+        with suppress(GameError):
+            await native("Player.teleport", x=back[0], y=back[1], z=back[2] + 20)
+        result.update(ok=False, reason="fell-off-terrain", returnedTo=back,
+                      hint="the walk left the terrain and the player was put back; reach the marker through a door "
+                           "or road (nav_nearby kind=door, travel_to_ref), not this tool")
+    if hops:
+        result["hops"] = hops
+    return result
+
+
+OVERLAY_NOT_YET = {"overlay-closed", "overlay-has-no-cursor", "overlay-unavailable"}
+
+
+async def overlay_call(native, wait_s, **params):
+    """VN.overlay, retried while the panel is not up or has no cursor yet. A pick that went through (ok) is
+    never repeated; the final reply carries waitedS and a hint naming the blocker."""
+    began = time.monotonic()
+    while True:
+        result = await native("VN.overlay", retry_on_disconnect=False, **params)
+        waited = time.monotonic() - began
+        pending = (result.get("reason") in OVERLAY_NOT_YET or
+                   (params.get("action") == "read" and result.get("open") is False))
+        if not pending or waited >= wait_s:
+            if waited >= 1:
+                result["waitedS"] = round(waited, 1)
+            if pending:
+                result["hint"] = ("the OStim VN panel is not up: the story has not started, or it ended. "
+                                  "ostim_wait action=start waits for it; ostim_end_thread clears a stuck scene")
+            elif result.get("reason") == "game-menu-open":
+                result["hint"] = "a game menu or message box is open over the panel: close it (snapshot lists it)"
+            return result
+        await asyncio.sleep(0.5)
 
 
 def hours_to_dawn(hour):
@@ -334,11 +463,13 @@ def register(mcp, native, manager, mode, sleep_at_bed):
     @mcp.tool()
     async def walk_to_quest_marker(quest: str = "", timeout_s: float = 120) -> str:
         """Walk to a tracked compass marker. Use the Journal title, or omit it to follow the first tracked marker.
-        Stops for dialogue, combat or a menu so you can decide what to do next."""
+        Stops for dialogue, combat or a menu so you can decide what to do next. Checks the target first: a
+        marker in another cell is reached through the load door that leads there (taken automatically when one
+        is near), and a target with no navmesh path is refused with the reason instead of walked at. A walk that
+        leaves the terrain (a fall) is stopped and the player put back where the walk began."""
         if not 1 <= timeout_s <= 180:
             raise GameError("timeout_s must be 1 to 180")
-        return output(await flows.walk_to_goal(native, manager, {"questTarget": quest, "trackedOnly": True},
-                                               timeout_s, route=None))
+        return output(await walk_to_marker(native, manager, quest, timeout_s))
 
     @mcp.tool()
     async def wait_hours(hours: int, timeout_s: float = 90) -> str:
@@ -347,15 +478,33 @@ def register(mcp, native, manager, mode, sleep_at_bed):
             return output(await rest_evidence(native, lambda: use_wait_menu(native, manager, hours, timeout_s)))
 
     @mcp.tool()
-    async def vn_read() -> str:
-        """Read the OStim VN overlay's current visible speaker, line, choice text and whether the beat ends the story."""
-        return output(await native("VN.overlay", action="read"))
+    async def vn_read(wait_s: float = 4) -> str:
+        """Read the OStim VN overlay's current visible speaker, line, choice text and whether the beat ends the story.
+        Waits up to wait_s seconds for the panel to open (the first seconds of a story it is not there yet)."""
+        return output(await overlay_call(native, wait_s, action="read"))
 
     @mcp.tool()
-    async def vn_pick(text: str, ordinal: int | None = None) -> str:
-        """Pick a visible OStim VN choice by exact text. For identical labels, pass their one-based ordinal."""
+    async def vn_pick(text: str | None = None, ordinal: int | None = None, index: int | None = None,
+                      wait_s: float = 6) -> str:
+        """Pick a visible OStim VN choice by exact text, or by position: index is the 1-based number of the choice
+        as vn_read lists them (index=2 is the second button), no text needed. For identical labels pass text and
+        their one-based ordinal. Waits up to wait_s seconds for the panel to take the click (overlay not open
+        yet, or no cursor yet); the reply names what still blocks it."""
+        if (text is None) == (index is None):
+            raise GameError("pass either text or index (1-based position in vn_read's choices)")
         async with mode.action:
-            result = await native("VN.overlay", action="pick", text=text, ordinal=ordinal, retry_on_disconnect=False)
+            if index is not None:
+                shown = await overlay_call(native, wait_s, action="read")
+                if shown.get("open") is False or shown.get("reason") in OVERLAY_NOT_YET:
+                    return output({**shown, "ok": False})
+                choices = [c.get("text") if isinstance(c, dict) else c for c in shown.get("choices") or []]
+                if not 1 <= index <= len(choices):
+                    return output({"ok": False, "reason": "no-such-choice", "index": index, "choices": choices,
+                                   "hint": "index is 1-based; vn_read shows the choices on screen now"
+                                   if choices else "no choices are shown: vn_forward until they appear"})
+                text = choices[index - 1]
+                ordinal = choices[:index].count(text) if choices.count(text) > 1 else ordinal
+            result = await overlay_call(native, wait_s, action="pick", text=text, ordinal=ordinal)
             if mode.enabled and result.get("ok"):
                 choice = {"text": result["choice"]}
                 if "ordinal" in result:

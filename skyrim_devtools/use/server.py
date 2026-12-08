@@ -16,7 +16,7 @@ import time
 
 from mcp.server.fastmcp import FastMCP, Image
 
-from . import capture, combat, flows, modtest, ostim, perception, player_mode, playtest, profile_tools, saves, spellcast, vanilla
+from . import capture, combat, flows, lecture, modtest, ostim, perception, player_mode, playtest, profile_tools, saves, spellcast, vanilla
 from .alerts import AlertBoard
 from .focus import focus_game
 from .manager import STUCK_CODE, GameError, GameManager, input_ready, plugin_report
@@ -475,7 +475,9 @@ def build_server(manager, recorder=None, board=None):
                 chunk = min(24, left)
                 step = await player_mode.use_wait_menu(native, manager, chunk,
                                                        max(5, min(300, deadline - time.monotonic())))
-                steps.append({"via": "wait-menu", **{k: step.get(k) for k in ("ok", "reason", "hours", "advancedHours")}})
+                steps.append({"via": "wait-menu", **{k: step.get(k) for k in ("ok", "reason", "hours", "advancedHours",
+                                                                               "openedBy", "tried", "hint")
+                                                     if step.get(k) is not None}})
                 if not step.get("ok"):
                     if method == "menu":
                         return {"ok": False, "reason": step.get("reason"), "steps": steps, "time": await native("Game.time"),
@@ -551,6 +553,59 @@ def build_server(manager, recorder=None, board=None):
             result["flags"] = await read_flags(flags)
         return dumps(result)
 
+    MOVETO = re.compile(r"\s*moveto\s+(\S+)", re.IGNORECASE)
+
+    async def where_is(who):
+        """(position, cell, ref id) of the player, a hex reference or the console selection; None when unknown."""
+        try:
+            if who in ("player", "14", "00000014", "0x14"):
+                state = await manager.call("Player.state")
+                return state.get("pos"), state.get("cell"), "00000014"
+            if who == "selected":
+                who = (await manager.call("Console.selection")).get("refID")
+                if not who:
+                    return None
+            info = await manager.call("Ref.get", refID=who)
+            cell = info.get("cell")
+            return info.get("pos"), cell.get("editorID") if isinstance(cell, dict) else cell, info.get("refID") or who
+        except (GameError, KeyError):
+            return None
+
+    async def exec_console(command, target, wait_s=10):
+        """Console.execute that waits out "console not available yet" for wait_s seconds, and checks a moveto:
+        returns (result, note). note is None unless moveto left the mover where it was."""
+        probe = None
+        if MOVETO.match(command) and manager.has_method("Ref.get"):
+            probe = await where_is(target if target != "none" else "player")
+        end = time.monotonic() + wait_s
+        while True:
+            try:
+                result = await manager.call("Console.execute", command=command, target=target,
+                                            retry_on_disconnect=False)
+                break
+            except GameError as error:
+                if error.rpc_code != -32007 or time.monotonic() >= end:
+                    if error.rpc_code == -32007:
+                        raise GameError(f"{error} (retried for {wait_s:.0f} s): close menus and wait_for playable, "
+                                        "then call again") from error
+                    raise
+                await asyncio.sleep(0.5)
+        if probe is None or not probe[0]:
+            return result, None
+        await asyncio.sleep(0.5)  # the engine queues MoveTo
+        after = await where_is(target if target != "none" else "player")
+        destination = MOVETO.match(command).group(1)
+        if after and after[0] and math.dist(after[0], probe[0]) < 10 and after[1] == probe[1]:
+            mover = probe[2]
+            if destination.casefold() in ("player", "14", "00000014") and mover == "00000014":
+                why = "moveto player on the player itself does nothing"
+            else:
+                why = f"{mover} did not move (no such reference, not loaded, or the command went to a different selection)"
+            return result, (f"NOTE: {why}. To bring an NPC to the player use actor_relocate ref_id=<npc> "
+                            "(destination_ref_id defaults to the player); to move the player use travel_to_npc / "
+                            "travel_to_ref; target=<npc hex ref> runs the command on that reference.")
+        return result, None
+
     async def run_console_batch(commands, target, verbose=False):
         """Run ordered console commands; stops at the first RPC failure and reports its index."""
         if not re.fullmatch(CONSOLE_TARGET, target) or not 1 <= len(commands) <= 32:
@@ -569,11 +624,12 @@ def build_server(manager, recorder=None, board=None):
         async with console_lock:
             for index, (step_target, command) in enumerate(steps):
                 try:
-                    result = await manager.call("Console.execute", command=command, target=step_target,
-                                                retry_on_disconnect=False)
+                    result, note = await exec_console(command, step_target)
                 except GameError as error:
                     return {"ok": False, "results": results, "failedIndex": index, "error": str(error)}
                 step = {"command": command, "target": step_target, "lines": result["lines"]}
+                if note:
+                    step["note"] = note
                 results.append(compact_travel_output(step, verbose))
         return {"ok": True, "results": results}
 
@@ -611,11 +667,11 @@ def build_server(manager, recorder=None, board=None):
         if not re.fullmatch(CONSOLE_TARGET, target):
             raise GameError("target is player, selected, none or a hex reference ID")
         async with console_lock:
-            result = await manager.call("Console.execute", command=command, target=target)
+            result, note = await exec_console(command, target)
         result = compact_travel_output({**result, "command": command}, verbose)
         if summary:
-            return dumps({**result, "target": target, "lineCount": len(result["lines"])})
-        lines = result["lines"]
+            return dumps({**result, "target": target, "lineCount": len(result["lines"]), "note": note})
+        lines = result["lines"] + ([note] if note else [])
         if omitted := result.get("omittedLines"):
             lines = [f"({omitted} condition traces omitted; use verbose=true)", *lines]
         return "\n".join(lines) or "(no output)"
@@ -1362,6 +1418,12 @@ def build_server(manager, recorder=None, board=None):
         result = await native("Dialogue.close")
         if isinstance(result, dict):
             result.pop("state", None)
+            path = (getattr(manager, "talk_path", None) or {}).get("path")
+            if path:
+                result["resumePath"] = path
+                result["hint"] = ("a new conversation starts at the greeting; talk_to npc=<same npc> topics=resumePath "
+                                  "replays these topics in one call")
+                manager.talk_path = None
         return dumps(result)
 
     @mcp.tool()
@@ -1573,6 +1635,7 @@ def build_server(manager, recorder=None, board=None):
     capture.register(mcp, manager, recorder)
     combat.register(mcp, native, manager)
     spellcast.register(mcp, native, manager)
+    lecture.register(mcp, native, manager, player)
     perception.register(mcp, native, manager)
     saves.register(mcp, manager, native)
     profile_tools.register(mcp, native, manager)
@@ -1661,7 +1724,7 @@ def build_server(manager, recorder=None, board=None):
                        sprint: bool | None = None, on_combat: str | None = None, on_dialogue: str | None = None,
                        on_message_box: str | None = None, on_menu: str | None = None,
                        invulnerable: bool | None = None, via: list | None = None, route: str | None = None,
-                       activate: bool | None = None, stuck: dict | bool | None = None) -> str:
+                       activate: bool | None = None, stuck: dict | bool | None = None, replace: bool = True) -> str:
         """Start walking the player to a goal in the background (Nav.goto); returns at once. goal is one of
         {"refID": "0001A2B3"}, {"x":..,"y":..,"z":..}, {"cell": "<editor id>"}, {"place": "Riverwood"} (a
         location name or id from nav_places), {"questTarget": "<quest editor id, id or name>"} (where the compass
@@ -1688,15 +1751,19 @@ def build_server(manager, recorder=None, board=None):
         it stops getting anywhere, when the distance to the goal stops shrinking (15 s) or when it keeps
         re-entering the same door, and then fails with `stuck` (nav_wait shows it under "stuck"). `stuck`
         tunes it: {"distance": 40, "windowS": 3, "maxFailures": 3, "totalS": 20, "progressWindowS": 15,
-        "progressGain": 100, "doorRepeat": 2, "doorWindowS": 60}, or false to turn it off."""
+        "progressGain": 100, "doorRepeat": 2, "doorWindowS": 60}, or false to turn it off. replace (default true)
+        cancels a navigation that is still running (or left behind by a tool) and starts this one; false refuses."""
         if player.enabled:
             on_dialogue = on_dialogue or "stop"
             on_message_box = on_message_box or "stop"
             on_menu = on_menu or "stop"
-        return dumps(await native("Nav.goto", goal=goal, mode=mode, timeoutS=timeout_s, run=run, sprint=sprint,
-                                  onCombat=on_combat, onDialogue=on_dialogue, onMessageBox=on_message_box,
-                                  onMenu=on_menu, invulnerable=invulnerable, via=via, route=route,
-                                  activate=True if activate else None, stuck=stuck))
+        params = dict(goal=goal, mode=mode, timeoutS=timeout_s, run=run, sprint=sprint,
+                      onCombat=on_combat, onDialogue=on_dialogue, onMessageBox=on_message_box,
+                      onMenu=on_menu, invulnerable=invulnerable, via=via, route=route,
+                      activate=True if activate else None, stuck=stuck)
+        if replace:
+            return dumps(await flows.start_nav(native, **params))
+        return dumps(await native("Nav.goto", **params))
 
     @mcp.tool()
     async def nav_plan(ref_id: str | None = None, x: float | None = None, y: float | None = None,
@@ -1745,8 +1812,18 @@ def build_server(manager, recorder=None, board=None):
 
     @mcp.tool()
     async def nav_cancel() -> str:
-        """Stop the running navigation and release the movement keys."""
-        return dumps(await native("Nav.cancel"))
+        """Stop the running navigation and release the movement keys. Also clears a navigation a tool left
+        behind (it cancels with and without the id and re-checks Nav.status). Reply: cancelled (one was running),
+        active (still running after the cancel: should be false)."""
+        before = await native("Nav.status")
+        reply = await native("Nav.cancel")
+        cleared = await flows.clear_nav(native)
+        if before.get("active") and not reply.get("cancelled"):
+            reply["cancelled"] = cleared
+        reply.update(wasActive=bool(before.get("active")), active=not cleared)
+        if not cleared:
+            reply["hint"] = "the navigation would not cancel: game_status, then game_stop and game_start"
+        return dumps(reply)
 
     @mcp.tool()
     async def record_start(hz: float | None = None, fields: list[str] | None = None, name: str | None = None) -> str:

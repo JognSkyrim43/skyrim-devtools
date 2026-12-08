@@ -194,14 +194,18 @@ def register(mcp, native, manager):
         while the button is held (default 2 s); fire-and-forget spells need a short press (default 0.25 s).
         Refuses when the window is not in the foreground (the press would do nothing) and reports
         castObserved from the game's spell-cast events; ok=false when no cast happened. To cast at a
-        non-actor reference or prove a scripted hit, use cast_spell."""
+        non-actor reference or prove a scripted hit, use cast_spell. hold_ms is 50-60000 (default as above); for a
+        hold that must end on an event (a lecture's "cast the ward" until "Excellent work"), use cast_when_subtitle."""
+        if hold_ms is not None and not 50 <= hold_ms <= 60000:
+            raise GameError("hold_ms is 50 to 60000")
         from .spellcast import ensure_foreground, summarize
         window = await ensure_foreground(manager, focus=True)
         if not window["foreground"] and not window["headless"]:
             raise GameError("Skyrim is not in the foreground, so the cast button would do nothing. Call game_focus "
                             "(or click the game window) and retry, or use cast_spell mode=papyrus.")
         cursor = manager.event_total
-        reply = await native("Combat.cast", hand=hand, holdMs=hold_ms, face=face, refID=ref_id)
+        reply = await native("Combat.cast", hand=hand, holdMs=hold_ms, face=face, refID=ref_id,
+                             timeout=(hold_ms or 2000) / 1000 + 20)
         deadline = time.monotonic() + 1.5
         summary = {}
         while time.monotonic() < deadline:

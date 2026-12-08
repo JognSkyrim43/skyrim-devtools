@@ -423,3 +423,20 @@ game_stop {}                                     {"phase":"stopped","cleanExit":
 ## Tests
 
 `python3.13 -m unittest discover -s tests` runs the server against a fake host and plugin; no game is needed.
+
+## Batch 2 tools (round B friction)
+
+| Tool | Use |
+|---|---|
+| `nav_goto {goal, replace=true}` / `nav_cancel` | `replace` cancels a stale navigation first; `nav_cancel` clears one a tool left behind and reports `wasActive` / `active` |
+| `follow_npc {npc, idle_s=20, until}` | follows through pauses; `npc-stopped` only after `idle_s` within 60 units; always cancels its navigation (`navCleared`); `reason: error` instead of an exception |
+| `walk_to_quest_marker` | takes a door to a marker in another cell, refuses `no-navmesh-path`, undoes a fall (`fell-off-terrain`) |
+| `talk_to {topics: [text \| "A > B" \| index], restart}` | topic paths, continues an open conversation, returns `path`; reaches NPCs in unloaded interiors through their door (`viaDoor`) and fails in seconds with the doors it saw |
+| `dialogue_close` | returns `resumePath` to replay with `talk_to topics=` |
+| `vn_pick {index}` / `vn_read` / `vn_state` | 1-based `index`; all wait (`wait_s`) for the panel instead of failing in the first seconds |
+| `console` / `console_batch` | wait out "console not available yet"; a `moveto` that moved nothing adds a NOTE naming `actor_relocate` |
+| `ostim_end_thread` | presses OStim's End key, closes the OStim / VN menus; a no-op without a scene unless `force=true` |
+| `cast_when_subtitle {spell, text, hand, release_text, release_quest, release_stage, stand_at, face}` | casts right after a subtitle and holds until another subtitle or a quest stage |
+| `attend_lecture` | MG01's lecture in one call (stands at 000F9363, Lesser Ward in the left hand, faces Tolfdir, casts after "cast the ward", holds until "Excellent" / MG01 200) |
+| `combat_cast {hold_ms}` | up to 60000 ms (DLL API level 5) |
+| `wait_until_hour` / `wait_game_time` | the Wait menu is opened by key, then after focusing the window, then directly; the step reports `openedBy` or `tried` + hint |

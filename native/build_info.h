@@ -13,5 +13,6 @@ namespace devtools
     // the MCP server can say "the plugin is stale, redeploy it" instead of failing on a missing method later.
     // 3: Magic.aimAt / Magic.castAt, Dialogue.ready|start allowScene + scene details, Session.listSaves mtimeMs.
     // 4: Magic.aimAt / Magic.castAt offsetZ (castAt casts aimed spells along the aim), Combat.cast charge-aware hold.
-    inline constexpr int kApiLevel = 4;
+    // 5: Combat.cast holdMs up to 60000 (was 8000), for long concentration holds.
+    inline constexpr int kApiLevel = 5;
 }

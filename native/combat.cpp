@@ -579,7 +579,7 @@ DEVTOOLS_MODULE(Combat)
         // 0.5 s); released earlier, nothing happens. The default holds past the charge.
         const auto charge = static_cast<std::int64_t>(spell->GetChargeTime() * 1000.0f);
         const auto hold = std::chrono::milliseconds(
-            std::clamp<std::int64_t>(Optional<std::int64_t>(params, "holdMs", concentration ? 2000 : charge + 350), 50, 8000));
+            std::clamp<std::int64_t>(Optional<std::int64_t>(params, "holdMs", concentration ? 2000 : charge + 350), 50, 60000));
         Json out{ { "spell", Equipped(spell) }, { "concentration", concentration }, { "holdMs", hold.count() },
             { "chargeMs", charge },
             { "magickaBefore", Round(magicka, 0) } };
@@ -596,7 +596,7 @@ DEVTOOLS_MODULE(Combat)
                 reply->Fail(result["error"].value("code", code::notFound), result["error"].value("message", "input failed"));
             }
         }));
-    }, { .thread = Thread::Main, .timeout = 15s });
+    }, { .thread = Thread::Main, .timeout = 70s });
 
     // Aims at any reference, not only actors: an activator, a target dummy, a marker. Used before casting at it.
     Register("Magic.aimAt", [](const Json& params) {

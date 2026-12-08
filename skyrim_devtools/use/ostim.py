@@ -1,6 +1,7 @@
 """Wait for the OStim VN log's player thread and overlay lifecycle markers."""
 
 import asyncio
+from contextlib import suppress
 from functools import partial
 import json
 from pathlib import Path
@@ -141,6 +142,22 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
     calls = asyncio.Lock()
     story_actions = asyncio.Lock()
 
+    async def execute_retry(wait_s=12, **params):
+        """Console.execute that waits out "console not available yet" / "could not set the console selection"
+        (the first seconds after a load or a scene start) instead of failing the call."""
+        end = time.monotonic() + wait_s
+        while True:
+            try:
+                return await native("Console.execute", retry_on_disconnect=False, **params)
+            except GameError as error:
+                if error.rpc_code != -32007:
+                    raise
+                if time.monotonic() >= end:
+                    raise GameError(f"{error} (retried for {wait_s:.0f} s). The console is busy or a menu has it: "
+                                    "close menus (snapshot shows which), wait_for playable, then call again; "
+                                    "OStim VN checks do not need the console selection when cast=nearby.") from error
+            await asyncio.sleep(0.5)
+
     async def console_result(command, operation, parse, timeout_s, selection=None, selection_out=None,
                              check_popup=None, retry_grace=None, load_epoch=None):
         log = getattr(manager.host, "ostim_log_path", None) or manager.config.get("ostimLog")
@@ -159,13 +176,12 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                             if actor.get("type") != "actor":
                                 raise GameError("actor must be a placed NPC reference ID")
                         pick = "14" if selection == "00000014" else selection
-                        await native("Console.execute", command=f"prid {pick}", target="none",
-                                     loadEpoch=load_epoch, retry_on_disconnect=False)
+                        await execute_retry(command=f"prid {pick}", target="none", loadEpoch=load_epoch)
                 if selection_out is not None:
                     selection_out["selectedRef"] = selection
                     if selection is None and manager.has_method("Console.selection"):
                         selection_out["selectedRef"] = (await native("Console.selection"))["refID"]
-                result = await native("Console.execute", retry_on_disconnect=False, **params)
+                result = await execute_retry(**params)
             for line in result.get("lines", []):
                 if (parsed := parse(line.strip())) is not None:
                     return parsed
@@ -257,29 +273,43 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
             result[key] = flag["value"] if flag["ok"] else {"error": flag["reason"]}
         return result
 
-    async def vn_command(operation, timeout_s, arg=None):
-        ticket = uuid4().hex
-        prefix = f"OSVCall: test {ticket} "
+    async def vn_command(operation, timeout_s, arg=None, wait_s=10):
+        """One OSVCall page command. "overlay-unavailable" (no scene or panel yet: the first seconds of a story)
+        is retried every 0.7 s for wait_s seconds; the reply then says how long it waited."""
+        began = time.monotonic()
+        while True:
+            ticket = uuid4().hex
+            prefix = f"OSVCall: test {ticket} "
 
-        def parse(line):
-            _, found, payload = line.partition(prefix)
-            if not found:
-                return None
-            try:
-                result = json.loads(payload)
-            except ValueError:
-                return None
-            if isinstance(result, dict) and type(result.get("ok")) is bool:
-                return result
+            def parse(line, prefix=prefix):
+                _, found, payload = line.partition(prefix)
+                if not found:
+                    return None
+                try:
+                    result = json.loads(payload)
+                except ValueError:
+                    return None
+                if isinstance(result, dict) and type(result.get("ok")) is bool:
+                    return result
 
-        command = " ".join(str(part) for part in ("OSVCall", operation, arg, ticket) if part is not None)
-        return json.dumps(await console_result(command, operation, parse, timeout_s))
+            command = " ".join(str(part) for part in ("OSVCall", operation, arg, ticket) if part is not None)
+            result = await console_result(command, operation, parse, timeout_s)
+            waited = time.monotonic() - began
+            if result.get("reason") != "overlay-unavailable" or waited >= wait_s:
+                if result.get("reason") == "overlay-unavailable":
+                    result["hint"] = (f"no OStim VN scene or panel after {waited:.0f} s: the story has not started or "
+                                      "already ended. ostim_wait action=start waits for a scene; vn_read shows the panel")
+                if waited >= 1:
+                    result["waitedS"] = round(waited, 1)
+                return json.dumps(result)
+            await asyncio.sleep(0.7)
 
     @mcp.tool()
-    async def vn_state(timeout_s: float = 5) -> str:
+    async def vn_state(timeout_s: float = 5, wait_s: float = 10) -> str:
         """Inspect the live OStim VN overlay's story, beat, line, speaker, text, actor emotions and shown choices.
-        Requires OStim VN dev commands and access to its info-level log (host path or ostimLog)."""
-        return await vn_command("vn-state", timeout_s)
+        Waits up to wait_s seconds for the overlay to appear (the first seconds of a story answer
+        overlay-unavailable) before giving up. Requires OStim VN dev commands and access to its info-level log."""
+        return await vn_command("vn-state", timeout_s, wait_s=wait_s)
 
     @mcp.tool()
     async def vn_next(timeout_s: float = 5) -> str:
@@ -424,6 +454,58 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
         and the overlay to hide. Pass since to ignore older starts and run_id to follow an exact run.
         Requires a readable OStim VN log."""
         return await wait_scene(action, story, version, run_id, thread_id, since, timeout_s, wait_for_overlay)
+
+    @mcp.tool()
+    async def ostim_end_thread(timeout_s: float = 12, key: int = 83, force: bool = False) -> str:
+        """End the player's running OStim scene and close the OStim VN panel: for a scene that stays up when its
+        story failed or ended early (clothed actors lying on the floor, a panel with no choices, vn_forward
+        answering next-not-visible). It presses OStim's End-scene key (DirectInput `key`, default 83 = numpad
+        period, OStim's default; pass your MCM key if you changed it), waits for the fade, then closes any OStim
+        / OStim VN menu still open. Without a sign of a scene (no OStim menu open, no VN panel) it does nothing
+        unless force=true, because the key with no scene running is not safe to press. Needs the window in the
+        foreground (game_focus). Reply: ok, what was open before and after, and the next step if it failed."""
+        from .spellcast import ensure_foreground
+
+        async def ostim_menus():
+            menus = await native("UI.listMenus")
+            return [m["name"] for m in menus if m.get("open") and re.search(r"ostim|osv", m["name"], re.IGNORECASE)]
+
+        async def panel():
+            if not manager.has_method("VN.overlay"):
+                return None
+            try:
+                reply = await native("VN.overlay", action="read", retry_on_disconnect=False)
+            except GameError:
+                return None
+            return bool(reply.get("open"))
+
+        before = {"menus": await ostim_menus(), "vnPanel": await panel()}
+        result = {"before": before, "pressed": False, "closed": []}
+        if not (before["menus"] or before["vnPanel"] or force):
+            result.update(ok=True, note="no OStim scene or VN panel is showing; nothing to end (force=true presses the key anyway)")
+            return json.dumps(result)
+        window = await ensure_foreground(manager, focus=True)
+        if not window["foreground"] and not window["headless"]:
+            raise GameError("Skyrim is not in the foreground, so the End key would do nothing. Call game_focus and retry.")
+        await native("Input.key", key=key, phase="tap", retry_on_disconnect=False)
+        result["pressed"] = True
+        deadline = time.monotonic() + max(2, min(60, timeout_s))
+        await asyncio.sleep(2.0)  # OStim fades out before it stops the thread
+        while time.monotonic() < deadline:
+            if not await ostim_menus() and not await panel():
+                break
+            await asyncio.sleep(0.5)
+        for name in await ostim_menus():
+            with suppress(GameError):
+                await native("UI.closeMenu", name=name, wait=True)
+                result["closed"].append(name)
+        after = {"menus": await ostim_menus(), "vnPanel": await panel()}
+        result["after"] = after
+        result["ok"] = not after["menus"] and not after["vnPanel"]
+        if not result["ok"]:
+            result["hint"] = ("the scene or panel is still up: check the End key in OStim's MCM (pass key=<code>), "
+                              "press Escape (press_key), or reload the save (reload)")
+        return json.dumps(result)
 
     @mcp.tool()
     async def osv_setup(story: str | None = None, version: str | None = None, sex: str | None = None,
