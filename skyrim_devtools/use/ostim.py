@@ -10,7 +10,7 @@ import time
 from urllib.request import ProxyHandler, build_opener
 from uuid import uuid4
 
-from . import flows, playtest, story_driver
+from . import flows, playtest, story_driver, story_pending as pending
 from .manager import GameError, input_ready
 
 META = re.compile(r"scene start \(thread (\d+)\): metadata \[([^]]*)\]")
@@ -23,6 +23,7 @@ RUN = re.compile(r"ModEvent OSV_ScriptRun(Start|End) \((\{.*\}),\s*(-?\d+(?:\.\d
 
 TERMINAL_CHOICE = re.compile(r"^\W*(replay|play again|finish|finished|close|done|end|the end|leave)\W*$", re.IGNORECASE)
 FINISH_CHOICE = re.compile(r"^\W*(finish|finished|close|done|end|the end|leave)\W*$", re.IGNORECASE)
+MAX_WAIT_S = 60  # no vn/story wait or poll runs longer than this (batch 9): it returns a reason instead
 COMMAND_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 
 
@@ -275,9 +276,22 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
             result[key] = flag["value"] if flag["ok"] else {"error": flag["reason"]}
         return result
 
+    async def pending_hint(result, waited):
+        """No panel after the wait: say whether a story ended or never started and what the booked one waits for."""
+        info = await pending.story_pending(native, manager)
+        state = (info.get("logState") or {}).get("state")
+        result["storyState"] = {"running": "running", "ended": "story-ended", "none": "no-story-started"}.get(state, "unknown")
+        result["storyPending"] = {key: info[key] for key in ("pending", "gameHour", "objectives", "summary")}
+        result["hint"] = (f"no OStim VN scene or panel after {waited:.0f} s ({result['storyState']}): "
+                          f"{info['summary']}. ostim_wait action=start waits for a scene (max {MAX_WAIT_S} s); "
+                          "never wait for a panel unless a story start was logged")
+
     async def vn_command(operation, timeout_s, arg=None, wait_s=10):
         """One OSVCall page command. "overlay-unavailable" (no scene or panel yet: the first seconds of a story)
-        is retried every 0.7 s for wait_s seconds; the reply then says how long it waited."""
+        is retried every 0.7 s for wait_s seconds (never more than MAX_WAIT_S); the reply then says how long it
+        waited, whether the last story ended or none started, and what the booked story waits for."""
+        wait_s = max(0.0, min(float(wait_s), MAX_WAIT_S))
+        timeout_s = max(0.5, min(float(timeout_s), MAX_WAIT_S))
         began = time.monotonic()
         while True:
             ticket = uuid4().hex
@@ -299,8 +313,9 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
             waited = time.monotonic() - began
             if result.get("reason") != "overlay-unavailable" or waited >= wait_s:
                 if result.get("reason") == "overlay-unavailable":
-                    result["hint"] = (f"no OStim VN scene or panel after {waited:.0f} s: the story has not started or "
-                                      "already ended. ostim_wait action=start waits for a scene; vn_read shows the panel")
+                    with suppress(Exception):
+                        await pending_hint(result, waited)
+                    result.setdefault("hint", f"no OStim VN scene or panel after {waited:.0f} s")
                 if waited >= 1:
                     result["waitedS"] = round(waited, 1)
                 return json.dumps(result)
@@ -309,8 +324,10 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
     @mcp.tool()
     async def vn_state(timeout_s: float = 5, wait_s: float = 10) -> str:
         """Inspect the live OStim VN overlay's story, beat, line, speaker, text, actor emotions and shown choices.
-        Waits up to wait_s seconds for the overlay to appear (the first seconds of a story answer
-        overlay-unavailable) before giving up. Requires OStim VN dev commands and access to its info-level log."""
+        Waits up to wait_s seconds (hard cap 60) for the overlay to appear (the first seconds of a story
+        answer overlay-unavailable) before giving up; with no panel the reply carries storyState (story-ended /
+        no-story-started) and storyPending (the booked story's place and hour window from the journal's [VN]
+        objective), so a tester never waits for a panel that is not coming. Requires OStim VN dev commands and access to its info-level log."""
         return await vn_command("vn-state", timeout_s, wait_s=wait_s)
 
     @mcp.tool()
@@ -326,6 +343,8 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
         apply: `finished` true, `cleanEnd` (panelClosed, threadEnded, ...) and `endChoiceNote`. A last line left
         at Replay applies nothing, which looks like a story that did not update the quest."""
         from .player_mode import overlay_call
+        timeout_s = max(0.5, min(float(timeout_s), MAX_WAIT_S))
+        wait_s = max(0.0, min(float(wait_s), MAX_WAIT_S))
         if not manager.has_method("VN.overlay"):
             return await vn_command("vn-next", timeout_s)
         before = await overlay_call(native, wait_s, action="read")
@@ -382,6 +401,14 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
         if type(index) is not int or not 0 <= index < 2**31:
             raise GameError("index must be a non-negative 32-bit choice index")
         return await vn_command("vn-choose", timeout_s, index)
+
+    @mcp.tool()
+    async def story_pending() -> str:
+        """What the booked OStim VN story waits for, without waiting: the journal's active [VN] objectives (text,
+        marker place, hour window and whether game time is inside it), the game hour, and whether the OStim VN log's
+        last story is running or ended. Use it instead of polling vn_state when no story is active: a story starts on
+        entering its place (or its hour window), never because a tester waits for the panel."""
+        return json.dumps(await pending.story_pending(native, manager))
 
     @mcp.tool()
     async def osv_refusal(fixture: str, timeout_s: float = 5) -> str:
@@ -527,6 +554,7 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
         action=start waits for the matching scene and its VN overlay. action=end waits for the thread to end
         and the overlay to hide. Pass since to ignore older starts and run_id to follow an exact run.
         Requires a readable OStim VN log."""
+        timeout_s = min(timeout_s, 120)  # hard cap (the wait always returns reason=timeout with what it saw)
         return await wait_scene(action, story, version, run_id, thread_id, since, timeout_s, wait_for_overlay)
 
     async def ostim_menu_names():
@@ -607,6 +635,7 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
         timeout, max-steps, stalled (Next stays unavailable ~16 s), menu-open (a game menu covers the panel),
         panel-not-open (no story). A scene that is moving (Next disabled) is waited for, not an error."""
         from .player_mode import overlay_call
+        wait_s = max(0.0, min(float(wait_s), MAX_WAIT_S))
         target = None
         if until.startswith("beat:") and until[5:]:
             target = until[5:]
@@ -888,14 +917,15 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
 
     @mcp.tool()
     async def osv_story(story: str | None = None, actor: str | None = None, steps: list[str] | None = None,
-                        until_beat: str | None = None, max_steps: int = 40, timeout_s: float = 90,
+                        until_beat: str | None = None, max_steps: int = 40, timeout_s: float = 60,
                         choices: list[int | str] | None = None, start_prompt: str | None = None,
                         finish: bool = False) -> str:
         """Start an OStim VN story or drive an active one. actor is an optional placed hex NPC ref.
         steps are explicit "next" or "choose <index>" operations. With choices, drive to the end
         (or until_beat) using the supplied zero-based indexes in order. An empty list drives until
         the first decision or the end. Without choices, until_beat repeats Next and stops at choices.
-        With no story argument, waits for a dialogue-triggered story to become active. start_prompt
+        With no story argument, waits (at most timeout_s, default 60) for a dialogue-triggered story to become active; when none does
+        the reply has storyState and storyPending (what the booked story waits for: place, hour window). start_prompt
         optionally selects Here or Follow me on the matching story-location prompt as it appears.
         Dismisses tutorials during startup and steps. timeout_s bounds each wait and max_steps
         bounds automatic driving. Returns wait timings, popup actions and the step trail.
@@ -978,7 +1008,11 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                     await asyncio.sleep(min(0.4, max(0, deadline - time.monotonic())))
                 state["waits"].append({"for": "active-story", "ms": round((time.monotonic() - began) * 1000)})
                 if not playing.get("value"):
-                    return json.dumps({**state, "ok": False, "reason": playing.get("reason", "no-active-story")})
+                    failed = {**state, "ok": False, "reason": playing.get("reason", "no-active-story"),
+                              "waitedS": round(time.monotonic() - began, 1)}
+                    with suppress(Exception):
+                        await pending_hint(failed, time.monotonic() - began)
+                    return json.dumps(failed)
                 state.update(story=playing.get("story") or playing["value"], version=playing["value"])
             result = await story_driver.drive_story(partial(console_result, load_epoch=epoch), state, steps,
                                                     until_beat, max_steps, timeout_s, choices, tutorial)

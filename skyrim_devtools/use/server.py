@@ -1125,6 +1125,9 @@ def build_server(manager, recorder=None, board=None):
         if method and (path is None or equals is None):
             raise GameError("method needs path and equals")
         timeout_s = min(max(timeout_s, 0.1), 300)
+        panel_wait = any(re.search(r"ostim|osv|(?<!\w)vn(?!\w)", str(m or ""), re.IGNORECASE) for m in (menu_open, menu_closed))
+        if panel_wait:
+            timeout_s = min(timeout_s, 60)  # a story panel that is not coming is never waited for longer (batch 9)
         start_total = manager.event_total
         began = time.monotonic()
         last = {}
@@ -1157,7 +1160,11 @@ def build_server(manager, recorder=None, board=None):
             if ok:
                 return dumps({"ok": True, "waitedMs": int((time.monotonic() - began) * 1000), "state": last})
             if time.monotonic() - began >= timeout_s:
-                return dumps({"ok": False, "waitedMs": int((time.monotonic() - began) * 1000), "state": last})
+                out = {"ok": False, "reason": "timeout", "waitedMs": int((time.monotonic() - began) * 1000), "state": last}
+                if panel_wait:
+                    out["hint"] = ("capped at 60 s for a story panel. story_pending says what the booked story waits for; "
+                                   "never wait for a panel unless a story start was logged")
+                return dumps(out)
             await asyncio.sleep(max(poll_ms, 50) / 1000)
 
     @mcp.tool()
@@ -1485,12 +1492,16 @@ def build_server(manager, recorder=None, board=None):
                               wait_for_story: str | None = None, story_version: str | None = None,
                               story_timeout_s: float = 30, wait_for_topic_end: bool = False,
                               after_quest: dict | None = None, expect_text: str | None = None,
-                              close: bool | None = None) -> str:
+                              close: bool | None = None, retry_vn: bool = True) -> str:
         """Choose a topic by 0-based index or text. Topic indices change between calls (the list reorders as
         topics are said), so pass expect_text (case-insensitive substring of the topic you mean) with an index:
         when the topic at that index does not match, nothing is clicked and the reply is ok=false,
         reason=topic-mismatch with the current topics (index, text) to choose from. text= picks by text
-        (substring) and needs no check. close=true closes the dialogue menu after the pick (after the reply
+        (an exact text first, then the one clearly best partial match; two near-equal matches such as Colette's
+        two [VN] ward topics are refused with reason=ambiguous-topic and the candidates) and needs no check.
+        retry_vn (default true): a text with "[VN]" that is not on screen (the first talk opened a vanilla greeting
+        branch) closes the conversation and talks to the same NPC once more before giving up; the reply says
+        `retried`. close=true closes the dialogue menu after the pick (after the reply
         was collected, and BEFORE waiting for wait_for_story, which only starts once the menu is closed);
         default: true with wait_for_story, else false, and a menu left open is reported as `menuLeftOpen` with
         a warning. wait=true collects the reply, skip=true skips captured
@@ -1515,12 +1526,43 @@ def build_server(manager, recorder=None, board=None):
             mismatch = topic_mismatch(shown, index, expect_text)
             if mismatch:
                 return dumps(mismatch)
+        story_timeout_s = min(max(story_timeout_s, 1), 60)
+        retried = None
         cursor = json.loads(await ostim_wait("mark"))["cursor"] if wait_for_story else None
         event_cursor = manager.event_total
         before_cursor = None
         with contextlib.suppress(GameError, TimeoutError):
             before_cursor = (await native("Dialogue.state", retry_on_disconnect=False)).get("cursor")
-        result = await native("Dialogue.select", index=index, text=text, retry_on_disconnect=False)
+        try:
+            result = await native("Dialogue.select", index=index, text=text, retry_on_disconnect=False)
+        except GameError as error:
+            if text is None or index is not None:
+                raise
+            # not found / several match: retry a missing [VN] topic once, prefer an exact text, then the clearly best one
+            live = await native("Dialogue.state", retry_on_disconnect=False)
+            if retry_vn and live.get("open") and flows.VN_TOPIC.search(text) and not flows.topic_present(live, text):
+                speaker = live.get("speaker") or {}
+                if speaker.get("refId"):
+                    again = await flows.reopen_conversation(manager, native, speaker["refId"], speaker.get("name"),
+                                                            True, timeout_ms)
+                    retried = {"reason": f"{text!r} was not on screen", "reopened": again is not None,
+                               "topicsBefore": flows.topic_texts(live)}
+                    if again is not None:
+                        live = again
+            chosen = flows.resolve_topic(live, text) if live.get("open") else None
+            if chosen and chosen.get("ambiguous"):
+                return dumps({"ok": False, "called": False, "reason": "ambiguous-topic", "text": text,
+                              "candidates": chosen["ambiguous"], **({"retried": retried} if retried else {}),
+                              "hint": "several topics match about equally: pass the exact text of one, or index with expect_text"})
+            if not chosen:
+                if retried:
+                    return dumps({"ok": False, "called": False, "reason": "topic-not-found", "text": text,
+                                  "retried": retried, "topics": flows.topic_texts(live), "error": str(error)})
+                raise
+            result = await native("Dialogue.select", index=chosen["index"], retry_on_disconnect=False)
+            result["matched"] = chosen["how"]
+        if retried:
+            result["retried"] = retried
         if player.enabled:
             await player.evidence(native, "dialogue-choice", {key: result.get(key) for key in ("speaker", "text", "index")},
                                   screenshot=True)
@@ -2148,9 +2190,12 @@ def build_server(manager, recorder=None, board=None):
                                               "nav_goto again (or nav_wait: it resumes once nothing hostile is left)"})
                 if saved and saved.get("resumes") and not last.get("stuck"):
                     return dumps({"done": True, "resumedAfterCombat": saved["resumes"], **last})
+                from .places import ladder_hint
+                climb = ladder_hint(last, (saved or {}).get("params", {}).get("goal")) if last.get("state") == "failed"                     or last.get("stuck") else None
+                extra = {"hint": climb} if climb and "hint" not in last else {}
                 if last.get("stuck"):
-                    return dumps({"done": True, "error": "stuck", **last})
-                return dumps({"done": True, **last})
+                    return dumps({"done": True, "error": "stuck", **last, **extra})
+                return dumps({"done": True, **last, **extra})
             if status["nav"].get("loading"):
                 loading_s += time.monotonic() - tick + max(poll_s, 0.25)
             if time.monotonic() - began - loading_s >= timeout_s:

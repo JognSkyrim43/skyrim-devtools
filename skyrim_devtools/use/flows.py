@@ -7,8 +7,10 @@ what happened, and report a mismatch as `ok: false` with the state found instead
 """
 
 import asyncio
+import difflib
 import json
 import math
+import re
 import time
 from contextlib import suppress
 
@@ -36,6 +38,54 @@ def spoken(lines):
 
 def topic_texts(state):
     return [topic.get("text") for topic in (state or {}).get("topics") or []]
+
+
+VN_TOPIC = re.compile(r"\[\s*vn\s*\]", re.IGNORECASE)
+
+
+def shown_topics(state):
+    """[(index, text)] of the topics on screen in a Dialogue.state reply."""
+    return [(topic.get("index", i), str(topic.get("text") or ""))
+            for i, topic in enumerate((state or {}).get("topics") or []) if isinstance(topic, dict)]
+
+
+def topic_present(state, wanted):
+    """True when some topic on screen holds `wanted` (case-insensitive substring). Pure."""
+    wanted = str(wanted).casefold().strip()
+    return any(wanted in text.casefold() for _, text in shown_topics(state))
+
+
+def resolve_topic(state, wanted):
+    """Which topic `wanted` means: an exact text (case-insensitive) first, then the one clearly best substring
+    match. Returns {"index", "text", "how"} ("exact" | "unique" | "best"), {"ambiguous": [{"index", "text"}...]} when several
+    match about equally, or None when none holds it (the caller passes the text on unchanged). Pure, for tests."""
+    wanted = str(wanted).casefold().strip()
+    topics = shown_topics(state)
+    exact = [(i, t) for i, t in topics if t.casefold().strip() == wanted]
+    if len(exact) == 1:
+        return {"index": exact[0][0], "text": exact[0][1], "how": "exact"}
+    pool = exact or [(i, t) for i, t in topics if wanted in t.casefold()]
+    if not pool:
+        return None
+    if len(pool) == 1:
+        return {"index": pool[0][0], "text": pool[0][1], "how": "unique"}
+    scored = sorted(((difflib.SequenceMatcher(None, wanted, t.casefold()).ratio(), i, t) for i, t in pool), reverse=True)
+    if scored[0][0] - scored[1][0] >= 0.2:
+        return {"index": scored[0][1], "text": scored[0][2], "how": "best"}
+    return {"ambiguous": [{"index": i, "text": t} for _, i, t in scored]}
+
+
+async def reopen_conversation(manager, native, ref_id, name=None, skip=True, timeout_ms=None):
+    """Close the dialogue menu and talk to the actor again (a first talk often opens a random vanilla greeting branch
+    without the [VN] topic). Returns the new Dialogue.state, or None when it would not reopen."""
+    with suppress(GameError):
+        await native("Dialogue.close")
+    await asyncio.sleep(0.6)
+    started = await open_dialogue(manager, native, ref_id, allow_scene=True, name=name)
+    if not started.get("opened"):
+        return None
+    state = await native("Dialogue.state")
+    return await native("Dialogue.waitIdle", timeoutMs=timeout_ms, skip=skip, since=state.get("cursor"))
 
 
 def pick_actor(refs, npc):
@@ -600,7 +650,7 @@ def register(mcp, native, manager, dismiss_popup_sweep):
     async def talk_to(npc: str, topics: list[str | int] | None = None, approach: bool = True, skip: bool = True,
                       close: bool = False, timeout_ms: int | None = None, dismiss_popups: bool = False,
                       travel_timeout_s: float = 60, travel: str = "auto", in_scene: bool = False,
-                      restart: bool = False) -> str:
+                      restart: bool = False, retry_vn: bool = True) -> str:
         """Open a conversation by NPC name or placed hex reference and pick topics in one call. Exact
         names win. With approach=true, walks through load doors when the NPC is in a different space
         and approaches NPCs farther than 400 units. `topics` are topic texts to pick in order
@@ -618,7 +668,13 @@ def register(mcp, native, manager, dismiss_popup_sweep):
         where it stands (restart=true closes and reopens it first); the reply's `path` is every topic picked so
         far in this conversation, so after a dialogue_close pass it again as topics to get back to the same place.
         An NPC inside an unloaded interior is reached through the door that leads there, and a failed trip says
-        which door to use next."""
+        which door to use next.
+        retry_vn (default true): when the FIRST topic asked for holds "[VN]" and is not on screen (the first talk often
+        opens a random vanilla greeting branch without it: J'zargo, Nirya, Onmund), the conversation is closed and
+        opened once more before giving up; the reply says so in `retried`. A topic text is matched exactly first,
+        then by the one clearly best partial match; two near-equal matches are refused with the candidates listed.
+        The reply has `teleported` true when the player was moved next to the NPC (travel=auto fell back to a
+        teleport, or the NPC was farther than 400 units and was reached by teleport)."""
         if not 1 <= travel_timeout_s <= 180:
             raise GameError("travel_timeout_s must be 1 to 180")
         if travel not in ("auto", "walk", "teleport"):
@@ -727,13 +783,28 @@ def register(mcp, native, manager, dismiss_popup_sweep):
                               hint="the NPC is speaking or the conversation ended: call talk_to again with the "
                                    "remaining topics (the open conversation is continued), or dialogue_state")
                 break
+            if (retry_vn and index == 0 and not path and isinstance(topic, str) and VN_TOPIC.search(topic)
+                    and not topic_present(state, topic) and "retried" not in result):
+                again = await reopen_conversation(manager, native, ref_id, name, skip, timeout_ms)
+                result["retried"] = {"reason": f"{topic!r} was not on screen at the first talk", "reopened": again is not None,
+                                     "topicsBefore": topic_texts(state)}
+                if again is not None:
+                    state = again
+                    result["steps"].append({"topic": None, "status": state.get("status"), "lines": spoken(state.get("lines")),
+                                            "retry": True})
             try:
                 if index == len(steps) - 1:
                     await mark_hud()
                 if isinstance(topic, int):
                     picked = await native("Dialogue.select", index=topic)
                 else:
-                    picked = await native("Dialogue.select", text=topic)
+                    chosen = resolve_topic(state, topic)
+                    if chosen and chosen.get("ambiguous"):
+                        result.update(ok=False, error=f"topic {topic!r} matches several topics: pick one by its exact text or index",
+                                      candidates=chosen["ambiguous"],
+                                      hint="the conversation stays open; call talk_to again with the exact text or an integer index")
+                        break
+                    picked = await native("Dialogue.select", index=chosen["index"]) if chosen and chosen["how"] == "best"                         else await native("Dialogue.select", text=topic)
             except GameError as error:
                 result.update(ok=False, error=f"topic {topic!r} not picked: {error}",
                               hint="pick one of `topics` below (text or 0-based index); the conversation stays open "
@@ -744,6 +815,10 @@ def register(mcp, native, manager, dismiss_popup_sweep):
             result["steps"].append({"topic": picked.get("text"), "status": state.get("status"),
                                     "lines": spoken(state.get("lines"))})
         manager.talk_path = {"ref": ref_id, "path": path}
+        travel_info = result.get("travel") or {}
+        if travel_info.get("mode") == "teleport" or result.get("walkFailed") or (
+                result.get("approached") and "travel" not in result):
+            result["teleported"] = True
         result["path"] = path
         result["status"] = state.get("status") or state.get("phase")
         if state.get("submenu"):

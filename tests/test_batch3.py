@@ -164,7 +164,7 @@ class Lecture(Base):
                      "Combat.draw", "Combat.state", "Console.execute", "Input.control")
         self.socket.playable = True
         self.socket.results["Quest.get"] = {"stage": 50}
-        self.socket.results["Player.state"] = {"pos": [0, 0, 0], "cell": {"formID": "1"}}
+        self.socket.results["Player.state"] = {"pos": [0, 0, 0], "cell": {"formID": "1", "name": "Hall of the Elements"}}
         self.socket.results["Ref.get"] = {"pos": [0, 0, 0]}
 
     async def test_takes_the_ward_topic_itself_when_the_spell_is_missing(self):

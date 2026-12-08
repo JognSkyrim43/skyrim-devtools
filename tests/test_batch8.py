@@ -61,9 +61,10 @@ class LectureDetection(unittest.TestCase):
 class AttendLectureFlow(Base):
     async def test_console_spell_when_the_conversation_will_not_open(self):
         from skyrim_devtools.use import flows
-        self.methods("Quest.get", "Dialogue.state", "Player.spells", "Console.execute", "Dialogue.close")
+        self.methods("Quest.get", "Dialogue.state", "Player.spells", "Console.execute", "Dialogue.close", "Player.state")
         self.socket.results.update({
             "Quest.get": {"stage": 50}, "Dialogue.state": {"open": False}, "Dialogue.close": {},
+            "Player.state": {"pos": [0, 0, 0], "cell": {"name": "Hall of the Elements"}},
             "Player.spells": [{"spells": []}, {"spells": []}, {"spells": [{"name": "Lesser Ward"}]}],
             "Console.execute": {}})
 

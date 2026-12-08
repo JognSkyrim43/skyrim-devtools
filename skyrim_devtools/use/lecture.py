@@ -136,6 +136,61 @@ async def wait_for_lecture(native, tolfdir, max_s, poll_s=2.0):
         await asyncio.sleep(poll_s)
 
 
+WARD_STEP_FORMS = ("0009152B", "000E0C65")   # MG01WardScene (cast now), MG01WardGetInPlace
+WARD_STAGE = 50                              # MG01 stage of the ward step (round H/I: the cue and the scene at stage 50)
+
+
+def at_ward_step(infos, stage):
+    """True when the class is past the debate: the ward scene (or its get-in-place scene) holds someone, or MG01 is at
+    the ward stage (50 up to, not including, the finished 200). Pure, for tests."""
+    if any(scene_form(i) in WARD_STEP_FORMS and i.get("playing") is not False for i in infos or []):
+        return True
+    return stage is not None and WARD_STAGE <= stage < 200
+
+
+async def wait_for_ward_step(native, tolfdir, max_s, poll_s=2.0, tick=None, tick_every=20.0):
+    """After the classroom scene (the debate, which runs for minutes) is seen: wait, bounded by max_s, until the actual
+    ward step is up (at_ward_step). `tick` (async) runs every tick_every s to keep the player in place. Returns
+    {reached, waitedS, stage, via}; reached False when max_s ran out."""
+    began = time.monotonic()
+    next_tick = began + tick_every
+    while True:
+        infos = await scene_infos(native, tolfdir)
+        stage = await quest_stage(native, "MG01")
+        if at_ward_step(infos, stage):
+            via = "ward-scene" if any(scene_form(i) in WARD_STEP_FORMS for i in infos) else f"stage {stage}"
+            return {"reached": True, "waitedS": round(time.monotonic() - began, 1), "stage": stage, "via": via}
+        if stage is not None and stage >= 200:
+            return {"reached": True, "waitedS": round(time.monotonic() - began, 1), "stage": stage, "via": "done"}
+        if time.monotonic() - began >= max_s:
+            return {"reached": False, "waitedS": round(time.monotonic() - began, 1), "stage": stage, "via": None,
+                    "scenes": [scene_name(i) for i in infos]}
+        if tick and time.monotonic() >= next_tick:
+            next_tick = time.monotonic() + tick_every
+            with suppress(GameError):
+                await tick()
+        await asyncio.sleep(poll_s)
+
+
+HALL = "Hall of the Elements"
+
+
+def is_hall(cell):
+    """True when a Player.state cell ({name, editorID} or a plain name) is the Hall of the Elements. Pure, for tests."""
+    if isinstance(cell, str):
+        cell = {"name": cell}
+    text = f"{(cell or {}).get('name') or ''} {(cell or {}).get('editorID') or ''}".casefold()
+    return HALL.casefold() in text or "hallofelements" in text.replace(" ", "") or "hallofthe elements" in text
+
+
+async def in_hall(native):
+    """(True/False, cell name): whether the player stands in the Hall of the Elements."""
+    me = await native("Player.state")
+    cell = me.get("cell") or {}
+    name = cell if isinstance(cell, str) else cell.get("name") or cell.get("editorID")
+    return is_hall(cell), name
+
+
 def dumps(value):
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
@@ -307,7 +362,8 @@ def register(mcp, native, manager, mode):
     async def attend_lecture(spell: str = "Lesser Ward", timeout_s: float = 120, topics: list[str] | None = None,
                              stand_at: str = LECTURE_SPOT, face: str = TOLFDIR, hold_s: float = 40,
                              wait_scene: str = DEBATE_SCENE, scene_wait_s: float = 45,
-                             lecture_wait_s: float = 30, allow_console_spell: bool = True) -> str:
+                             lecture_wait_s: float = 30, allow_console_spell: bool = True,
+                             ward_wait_s: float = 240, go_to_hall: bool = False) -> str:
         """The vanilla College lecture of MG01 (First Lessons) in one call, bounded by timeout_s (default 120,
         10-300): takes the dialogue topics it needs (`topics` in order, else the "I don't know any Ward spells"
         topic that gives the Lesser Ward, else the first topic), opens Tolfdir's conversation itself when the
@@ -332,9 +388,16 @@ def register(mcp, native, manager, mode):
         (`cueFallback`). While held, magicka is refilled every 8 s. When Tolfdir's conversation will not open
         (he is in a scene) and the spell is missing, allow_console_spell adds the Lesser Ward with the console.
         Reply: ok, `stage` (MG01 after), MG01Before/MG01After, and on failure reason, stuckAt, `scenes` (what
-        holds Tolfdir now) and a hint."""
-        if not 10 <= timeout_s <= 300 or not 0 <= scene_wait_s <= 600 or not 0 <= lecture_wait_s <= 300:
-            raise GameError("timeout_s is 10-300, scene_wait_s 0-600 and lecture_wait_s 0-300")
+        holds Tolfdir now) and a hint.
+        The player must stand in the Hall of the Elements: elsewhere the call fails at once (`reason`
+        not-in-hall) unless go_to_hall=true, which walks there first (go_to_location). When the classroom scene
+        (the debate: MG01ClassroomScene) is up it is NOT the cast step: no topics are taken and nothing is held;
+        the call waits up to ward_wait_s (0-600, default 240, not counted in timeout_s) for the ward step
+        (MG01WardScene / WardGetInPlace up, or MG01 stage 50), standing in place, and fails with
+        `debate-not-finished` when that runs out (`wardWait` in the reply)."""
+        if not 10 <= timeout_s <= 300 or not 0 <= scene_wait_s <= 600 or not 0 <= lecture_wait_s <= 300 \
+                or not 0 <= ward_wait_s <= 600:
+            raise GameError("timeout_s is 10-300, scene_wait_s 0-600, lecture_wait_s 0-300 and ward_wait_s 0-600")
         async with mode.action:
             began = time.monotonic()
             deadline = began + timeout_s
@@ -363,6 +426,19 @@ def register(mcp, native, manager, mode):
                                for entry in known.get("spells", []))
                 return False
 
+            progress["step"] = "check-location"
+            inside, cell_name = await in_hall(native)
+            if not inside:
+                if go_to_hall:
+                    from .places import go_to_location_impl
+                    trip = await go_to_location_impl(native, manager, HALL, 120, 3, True, None, "stop")
+                    steps.append(f"went to the Hall of the Elements: {trip.get('reason')}")
+                    inside, cell_name = await in_hall(native)
+                if not inside:
+                    return fail("not-in-hall", (
+                        f"the player is in {cell_name!r}, not the {HALL}: the lecture scene only runs there and "
+                        "the cast would find nobody. go_to_location 'Hall of the Elements' first, or pass "
+                        "go_to_hall=true"), cell=cell_name)
             if wait_scene and scene_wait_s > 0:
                 progress["step"] = "wait-for-scene"
                 scene_wait = await wait_for_scene_end(native, manager, hex_ref(TOLFDIR), wait_scene, scene_wait_s)
@@ -382,6 +458,32 @@ def register(mcp, native, manager, mode):
                 if lecture_wait.get("stage") is not None and lecture_wait["stage"] >= 200:
                     return dumps({"ok": True, "reason": "already-done", "MG01": lecture_wait["stage"],
                                   "lectureWait": lecture_wait})
+            ward_wait = None
+            if ward_wait_s > 0 and lecture_wait and lecture_wait.get("phase") == "classroom":
+                # the classroom scene is the debate: its topics are not the lecture's, and a cast now would only drain
+                # magicka. Stand at the marker and wait it out to the ward step.
+                progress["step"] = "wait-for-ward-step"
+                hold_spot = hex_ref(stand_at)
+
+                async def stay():
+                    me = await native("Player.state")
+                    target = await native("Ref.get", refID=hold_spot)
+                    if me.get("pos") and target.get("pos") and math.dist(me["pos"], target["pos"]) > 600:
+                        await native("Player.teleport", refID=hold_spot)
+                        await flows.wait_near(native, manager, hold_spot, 10, radius=400)
+                ward_wait = await wait_for_ward_step(native, hex_ref(TOLFDIR), ward_wait_s, tick=stay)
+                steps.append(f"debate: waited {ward_wait['waitedS']} s for the ward step "
+                             f"({'reached via ' + str(ward_wait['via']) if ward_wait['reached'] else 'not reached'})")
+                deadline = time.monotonic() + timeout_s
+                if not ward_wait["reached"]:
+                    return fail("debate-not-finished", (
+                        f"the classroom debate was still running after {ward_wait_s:.0f} s (MG01 stage "
+                        f"{ward_wait.get('stage')}, scenes {ward_wait.get('scenes')}): nothing was cast. Call "
+                        "attend_lecture again (it waits again), or wait_hours/hud_text to see where the class is"),
+                        wardWait=ward_wait, lectureWait=lecture_wait)
+                if ward_wait.get("via") == "done":
+                    return dumps({"ok": True, "reason": "already-done", "MG01": ward_wait["stage"],
+                                  "lectureWait": lecture_wait, "wardWait": ward_wait})
             opening = []
             progress["step"] = "conversation"
             for _ in range(10):
@@ -419,6 +521,16 @@ def register(mcp, native, manager, mode):
                         wanted = topics[len([o for o in opening if o])]
                     elif not await knows_spell():
                         wanted = next((t for t in texts if "ward" in t.casefold()), None)
+                    if wanted is None and not topics and not await knows_spell():
+                        # no Ward topic offered (a debate branch is showing): never pick a debate topic blindly
+                        steps.append(f"no ward topic among {texts}: leaving the conversation")
+                        form = SPELL_FORMS.get(spell.casefold())
+                        if allow_console_spell and form:
+                            await native("Console.execute", command=f"player.addspell {form}", target="none")
+                            steps.append(f"console: player.addspell {form} (no Ward topic offered)")
+                            await asyncio.sleep(3.5)
+                        opening.append(None)
+                        break
                     args = {"text": wanted} if wanted else {"index": 0}
                     picked = await native("Dialogue.select", **args)
                     opening.append(picked.get("text"))
@@ -468,6 +580,8 @@ def register(mcp, native, manager, mode):
             after = await quest_stage(native, "MG01")
             if lecture_wait:
                 result["lectureWait"] = lecture_wait
+            if ward_wait:
+                result["wardWait"] = ward_wait
             if not result.get("ok"):
                 with suppress(GameError):
                     result["scenes"] = [scene_name(i) for i in await scene_infos(native, hex_ref(TOLFDIR))]

@@ -9,6 +9,7 @@ here leads there but the player stands inside, they leave through the exit door 
 import asyncio
 import json
 import math
+import re
 import time
 from contextlib import suppress
 
@@ -171,6 +172,28 @@ async def take_door(native, manager, door, deadline, on_combat="stop"):
             "hint": "the door did not load a new cell (locked? an open menu or message box?): check snapshot"}
 
 
+# Cells whose goals lie below a ladder or trapdoor: Nav.goto cannot climb them and activating the ladder from the
+# top room leaves through the exterior door. travel_to_ref (a relocation: log it) reaches the goal.
+LADDER_NOTES = {
+    "midden": ("the Midden's forge and pedestal are on a LOWER level; nav_goto stops at the ladder (Ladder 00055DA5) "
+               "and activating it leaves to the exterior. Fallback: travel_to_ref 0010F73A (the forge pedestal), "
+               "a relocation to log. go_to_location only reaches the upper room"),
+}
+LADDER_BLOCKERS = re.compile(r"ladder|trapdoor|height", re.IGNORECASE)
+
+def ladder_hint(last, goal=None):
+    """A hint for a navigation that ended stuck or failed at a ladder, trapdoor or height gap (Nav cannot climb them):
+    travel_to_ref reaches the goal by relocation. None when the failure does not look like one. Pure, for tests."""
+    blob = json.dumps(last or {}, default=str)
+    if not LADDER_BLOCKERS.search(blob):
+        return None
+    ref = (goal or {}).get("refID") if isinstance(goal, dict) else None
+    where = f" {ref}" if ref else " <the goal's ref>"
+    return ("a ladder, trapdoor or height gap blocks the walk and Nav cannot climb it (activating the ladder may even "
+            f"leave the cell). Fallback: travel_to_ref{where} (a relocation: log it). The Midden's forge pedestal is "
+            "0010F73A; its ladder is 00055DA5")
+
+
 COMBAT_HINT = ("combat interrupted the walk and nothing was teleported. combat is the enemy list: combat_fight (or flee "
                "with nav_goto), then call go_to_location again; on_combat=\"fight\" fights and carries on by itself, "
                "\"pause\" waits for the fight to end, \"ignore\" walks on")
@@ -242,6 +265,14 @@ async def go_to_location_impl(native, manager, name, timeout_s, hops, enter, are
                 return result
             cell = entered.get("cell") or {}
             result.update(ok=True, reason="arrived", cell=cell, pos=entered.get("pos"))
+            if entered.get("via") == "teleport":
+                # the walk was stuck (a closed gate, an obstacle): the player was put on the door. Say so loudly.
+                result["teleported"] = True
+                result["teleportNote"] = (f"the walk to the door failed ({entered.get('walkFailed')}): the player was "
+                                          "teleported onto it. Log this as a relocation in a report")
+            here = f"{cell.get('name') or ''} {cell.get('editorID') or ''}".casefold()
+            if ladder_note := next((note for key, note in LADDER_NOTES.items() if key in here), None):
+                result["ladderNote"] = ladder_note
             if not cell_matches(name, cell):
                 result["note"] = f"arrived in {cell.get('name') or cell.get('editorID')!r}, a close match for {name!r}"
             return result

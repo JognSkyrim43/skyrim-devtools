@@ -93,6 +93,12 @@ def plugin_report(info, methods, config=None):
     return report
 
 
+# calls after which the journal lags a few seconds behind the game (a stage set, a topic or story pick)
+JOURNAL_CHANGING = re.compile(
+    r"(Console\.execute\s+(setstage|completequest|setobjective\w*|startquest|resetquest)(?!\w)"
+    r"|Dialogue\.select(?!\w)|VN\.overlay\s+(pick|forward)(?!\w))", re.IGNORECASE)
+
+
 class GameError(RuntimeError):
     """A failure to report to the playtester as-is."""
 
@@ -654,6 +660,8 @@ class GameManager:
             raise GameError(self._crash_text())
         if not self.alive:
             raise GameError(f"no game is running (phase: {self.phase}); call game_start first")
+        if JOURNAL_CHANGING.match(f"{method} {params.get('command') or ''} {params.get('action') or ''}"):
+            self.journal_dirty_at = time.monotonic()  # journal_read then settles by itself (batch 9)
         for attempt in range(2):
             try:
                 return await self.session.call(method, timeout=timeout, **params)

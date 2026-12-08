@@ -254,7 +254,29 @@ async def rest_evidence(native, action):
             "lostNotifications": hud.get("lost", 0), "popup": box if box.get("open") else None}
 
 
+async def close_map(native):
+    """Leave the MapMenu closed after a failed fast travel (an open map blocks nav and input). Returns whether it was
+    open and is now closed."""
+    with suppress(GameError, TimeoutError):
+        if (await native("UI.isMenuOpen", name="MapMenu")).get("open"):
+            await native("UI.closeMenu", name="MapMenu", wait=True)
+            return True
+    return False
+
+
 async def travel_on_map(native, manager, name, timeout_s):
+    """fast travel through the map; a failure before the trip starts closes the map and says so (`mapClosed`)."""
+    result = await _travel_on_map(native, manager, name, timeout_s)
+    if not result.get("ok") and result.get("reason") != "fast-travel-arrival-not-observed":
+        if await close_map(native):
+            result["mapClosed"] = True
+        if result.get("reason") == "map-markers-unavailable":
+            result["hint"] = (f"the map listed no markers (nothing discovered there, or the map did not load): "
+                              f"go_to_location / nav_goto goal={{\"place\": \"{name}\"}} walks instead")
+    return result
+
+
+async def _travel_on_map(native, manager, name, timeout_s):
     if not name.strip() or not 5 <= timeout_s <= 180:
         raise GameError("Provide a map label and timeout_s between 5 and 180")
     box = await native("UI.messageBox")
@@ -379,12 +401,14 @@ async def walk_to_marker(native, manager, quest, timeout_s):
     return result
 
 
+AUTO_SETTLE_S = 4.0
 OVERLAY_NOT_YET = {"overlay-closed", "overlay-has-no-cursor", "overlay-unavailable"}
 
 
 async def overlay_call(native, wait_s, **params):
     """VN.overlay, retried while the panel is not up or has no cursor yet. A pick that went through (ok) is
     never repeated; the final reply carries waitedS and a hint naming the blocker."""
+    wait_s = max(0.0, min(float(wait_s), 60.0))  # hard cap: a panel that is not coming is never waited for longer
     began = time.monotonic()
     while True:
         result = await native("VN.overlay", retry_on_disconnect=False, **params)
@@ -397,6 +421,11 @@ async def overlay_call(native, wait_s, **params):
             if pending:
                 result["hint"] = ("the OStim VN panel is not up: the story has not started, or it ended. "
                                   "ostim_wait action=start waits for it; ostim_end_thread clears a stuck scene")
+                with suppress(Exception):
+                    from .story_pending import story_pending
+                    info = await story_pending(native)
+                    result["storyPending"] = {k: info[k] for k in ("pending", "gameHour", "objectives", "summary")}
+                    result["hint"] += ". " + info["summary"]
             elif result.get("reason") == "game-menu-open":
                 result["hint"] = "a game menu or message box is open over the panel: close it (snapshot lists it)"
             return result
@@ -456,14 +485,25 @@ def register(mcp, native, manager, mode, sleep_at_bed):
         return output({"enabled": mode.enabled, "transcript": str(mode.transcript)})
 
     @mcp.tool()
-    async def journal_read(settle_ms: int = 0, wait_change: bool = False, max_wait_ms: int = 6000) -> str:
+    async def journal_read(settle_ms: int = 0, wait_change: bool = False, max_wait_ms: int = 6000,
+                           auto_settle: bool = True) -> str:
         """Read active journal entries, descriptions, visible objectives, and tracked map and compass markers.
         Right after a booking topic the journal still shows the OLD ask for about 2 s: settle_ms waits that long
         before reading (0-10000); wait_change=true reads once, then re-reads every 0.4 s until the journal
         differs from that first read or max_wait_ms (default 6000) runs out. The reply then carries `changed`
-        and `waitedMs` next to the journal."""
+        and `waitedMs` next to the journal.
+        auto_settle (default true): the journal lags 2-5 s behind a stage set, a topic pick or a story end. When
+        one of those happened less than 4 s ago (the tools note it) and neither settle_ms nor wait_change was
+        asked for, the read waits like wait_change until the journal differs or 4 s have passed since that change;
+        the reply has `autoSettled`. auto_settle=false reads at once."""
         if not 0 <= settle_ms <= 10000 or not 0 <= max_wait_ms <= 30000:
             raise GameError("settle_ms is 0-10000, max_wait_ms 0-30000")
+        dirty = getattr(manager, "journal_dirty_at", None)
+        auto = False
+        if auto_settle and not settle_ms and not wait_change and isinstance(dirty, (int, float)):
+            left_ms = int((AUTO_SETTLE_S - (time.monotonic() - dirty)) * 1000)
+            if left_ms > 0:
+                wait_change, max_wait_ms, auto = True, left_ms, True
         if settle_ms:
             await asyncio.sleep(settle_ms / 1000)
         first = await native("Journal.read")
@@ -475,6 +515,8 @@ def register(mcp, native, manager, mode, sleep_at_bed):
             await asyncio.sleep(0.4)
             current = await native("Journal.read")
         extra = {"changed": current != first, "waitedMs": round((time.monotonic() - began) * 1000)}
+        if auto:
+            extra["autoSettled"] = True
         if settle_ms:
             extra["settledMs"] = settle_ms
         return output({**current, **extra} if isinstance(current, dict) else current)
