@@ -114,7 +114,7 @@ def cell_matches(wanted, cell):
     return bool(cell) and wanted in {str(cell.get("name") or "").casefold(), str(cell.get("editorID") or "").casefold()}
 
 
-async def take_door(native, manager, door, deadline):
+async def take_door(native, manager, door, deadline, on_combat="stop"):
     """Walk to a load door and activate it (a closed door can stall a walk: then teleport onto it and activate).
     Returns {ok, via, ...} after the new cell is loaded and playable."""
     before = (await native("Player.state")).get("cell") or {}
@@ -122,8 +122,17 @@ async def take_door(native, manager, door, deadline):
     # Run (a walk across the College courtyard took longer than the old 45 s cap once in five) and spend most of
     # the time left, keeping 20 s for the load and the teleport fallback.
     budget = max(8, min(75, deadline - time.monotonic() - 20))
-    walk = await flows.walk_to_goal(native, manager, {"refID": door, "radius": 90}, budget, activate=True, run=True)
+    walk = await flows.walk_to_goal(native, manager, {"refID": door, "radius": 90}, budget, activate=True, run=True,
+                                    on_combat=on_combat)
     trip["via"] = "walk"
+    in_combat = False
+    if not walk.get("ok") and on_combat == "stop":
+        with suppress(GameError):
+            in_combat = bool((await native("Player.state")).get("inCombat"))
+    if flows.combat_stopped(walk) or in_combat:
+        # Never teleport past a fight: hand it to the caller (combat_fight, then call again)
+        return {"ok": False, **trip, "reason": "combat", "combat": await flows.combat_report(native),
+                "hint": COMBAT_HINT}
     if not walk.get("ok"):
         trip.update(walkFailed=walk.get("reason"), via="teleport")
         near = None
@@ -162,6 +171,11 @@ async def take_door(native, manager, door, deadline):
             "hint": "the door did not load a new cell (locked? an open menu or message box?): check snapshot"}
 
 
+COMBAT_HINT = ("combat interrupted the walk and nothing was teleported. combat is the enemy list: combat_fight (or flee "
+               "with nav_goto), then call go_to_location again; on_combat=\"fight\" fights and carries on by itself, "
+               "\"pause\" waits for the fight to end, \"ignore\" walks on")
+
+
 def split_area(name, area=None):
     """('Frozen Hearth in Winterhold') -> ('Frozen Hearth', 'Winterhold'); an explicit area wins; else the table."""
     if area:
@@ -175,7 +189,7 @@ def split_area(name, area=None):
     return name, town
 
 
-async def go_to_area(native, manager, area, deadline):
+async def go_to_area(native, manager, area, deadline, on_combat="stop"):
     """Walk the player to a town's map marker (Nav.goto place), leaving a building through its exit first (Nav does
     that, one door hop). Returns {ok, ...}. Never teleports."""
     found = await native("Nav.places", contains=area, limit=10)
@@ -187,14 +201,18 @@ async def go_to_area(native, manager, area, deadline):
         return {"ok": False, "reason": "area-not-found", "area": area,
                 "hint": f"no map marker named like {area!r}: nav_places lists them"}
     budget = max(15, min(240, deadline - time.monotonic() - 25))
-    walk = await flows.walk_to_goal(native, manager, {"place": place.get("location") or place["name"]}, budget, run=True)
+    walk = await flows.walk_to_goal(native, manager, {"place": place.get("location") or place["name"]}, budget, run=True,
+                                    on_combat=on_combat)
+    if flows.combat_stopped(walk):
+        return {"ok": False, "reason": "combat", "area": place.get("name"), "combat": await flows.combat_report(native),
+                "hint": COMBAT_HINT}
     if not walk.get("ok"):
         return {"ok": False, "reason": "area-walk-failed", "area": place.get("name"), "walk": walk.get("reason"),
                 "hint": f"nav_goto goal={{\"place\": \"{place.get('name')}\"}} yourself, then call go_to_location again"}
     return {"ok": True, "area": place.get("name"), "elapsedS": round(budget, 1)}
 
 
-async def go_to_location_impl(native, manager, name, timeout_s, hops, enter, area=None):
+async def go_to_location_impl(native, manager, name, timeout_s, hops, enter, area=None, on_combat="stop"):
     deadline = time.monotonic() + timeout_s
     result = {"ok": False, "name": name, "steps": []}
     me = await native("Player.state")
@@ -217,10 +235,10 @@ async def go_to_location_impl(native, manager, name, timeout_s, hops, enter, are
                 result.update(ok=True, reason="found", door=door["door"], leadsTo=door["dest"],
                               pos=door.get("pos"), cell=here)
                 return result
-            entered = await take_door(native, manager, door["door"], deadline)
+            entered = await take_door(native, manager, door["door"], deadline, on_combat)
             step["entered"] = {k: entered.get(k) for k in ("ok", "via", "walkFailed", "distanceAfterWalk", "reason")}
             if not entered["ok"]:
-                result.update(reason=entered["reason"], hint=entered.get("hint"))
+                result.update(reason=entered["reason"], hint=entered.get("hint"), **({"combat": entered["combat"]} if entered.get("combat") else {}))
                 return result
             cell = entered.get("cell") or {}
             result.update(ok=True, reason="arrived", cell=cell, pos=entered.get("pos"))
@@ -232,10 +250,10 @@ async def go_to_location_impl(native, manager, name, timeout_s, hops, enter, are
             routed = True
             deadline = max(deadline, time.monotonic() + 150)  # a town-to-town walk needs more than the default 90 s
             step["routeThrough"] = area
-            moved = await go_to_area(native, manager, area, deadline)
+            moved = await go_to_area(native, manager, area, deadline, on_combat)
             step["areaTrip"] = {k: v for k, v in moved.items() if k != "hint"}
             if not moved["ok"]:
-                result.update(reason=moved["reason"], hint=moved.get("hint"))
+                result.update(reason=moved["reason"], hint=moved.get("hint"), **({"combat": moved["combat"]} if moved.get("combat") else {}))
                 return result
             continue
         # nothing here leads there: from inside a building, leave by the exit door and look again
@@ -248,9 +266,9 @@ async def go_to_location_impl(native, manager, name, timeout_s, hops, enter, are
                               "again, or use center_on_cell if you know the cell editor ID")
             return result
         step["exit"] = exits[0]["door"]
-        left = await take_door(native, manager, exits[0]["door"], deadline)
+        left = await take_door(native, manager, exits[0]["door"], deadline, on_combat)
         if not left["ok"]:
-            result.update(reason=left["reason"], hint=left.get("hint"))
+            result.update(reason=left["reason"], hint=left.get("hint"), **({"combat": left["combat"]} if left.get("combat") else {}))
             return result
     result.setdefault("reason", "too-many-hops")
     return result
@@ -277,7 +295,7 @@ def register(mcp, native, manager):
 
     @mcp.tool()
     async def go_to_location(name: str, timeout_s: float = 90, hops: int = 3, enter: bool = True,
-                             area: str | None = None) -> str:
+                             area: str | None = None, on_combat: str = "report") -> str:
         """Go to a named place through doors: resolves `name` (an interior such as "Hall of Attainment", a cell
         editor ID or a location name) to the load door near the player that leads there, walks to it (teleports
         onto a door the walk cannot reach), activates it and waits for the new cell to be playable. When no door
@@ -288,7 +306,14 @@ def register(mcp, native, manager):
         it walks to that town through the exterior (Nav.goto place, from a building via its exit), then finds the
         door there. The town comes from area="Winterhold", from a name like "Frozen Hearth in Winterhold" or from
         a built-in list of well-known vanilla inns and palaces; unknown place elsewhere: pass area. The
-        budget is extended to at least 150 s from the moment the walk starts."""
+        budget is extended to at least 150 s from the moment the walk starts.
+        Combat: on_combat="report" (default) stops the walk when a fight starts and returns reason=combat with
+        `combat` (the hostiles, nearest first, and your health): nothing is teleported past the fight, you decide
+        (combat_fight, flee, call again). "fight" fights the nearest enemy and carries on, "pause" waits until the
+        fight is over, "ignore" walks on."""
         if not 1 <= timeout_s <= 300 or not 1 <= hops <= 5:
             raise GameError("timeout_s is 1-300 and hops 1-5")
-        return dumps(await go_to_location_impl(native, manager, name, timeout_s, hops, enter, area))
+        if on_combat not in ("report", "fight", "pause", "ignore"):
+            raise GameError("on_combat is report, fight, pause or ignore")
+        policy = "stop" if on_combat == "report" else on_combat
+        return dumps(await go_to_location_impl(native, manager, name, timeout_s, hops, enter, area, policy))

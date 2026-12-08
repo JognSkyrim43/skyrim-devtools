@@ -113,7 +113,7 @@ class GoToLocationArea(unittest.IsolatedAsyncioTestCase):
                 state["cell"] = {"formID": "B", "name": "Winterhold"}
             return {"ok": True}
 
-        async def take(native_, manager, door_, deadline):
+        async def take(native_, manager, door_, deadline, on_combat="stop"):
             return {"ok": True, "cell": {"name": "Frozen Hearth"}, "pos": [0, 0, 0]}
 
         with patch("skyrim_devtools.use.flows.walk_to_goal", walk), patch.object(places, "take_door", take):

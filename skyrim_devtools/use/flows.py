@@ -112,6 +112,45 @@ async def clear_nav(native):
     return left is False
 
 
+FOLLOW_WHY = {
+    "dialogue": "a conversation opened (speaker {speaker}): answer it, then follow_npc again",
+    "scene-started": "the NPC entered a scene ({scene})",
+    "combat": "you or the NPC entered combat",
+    "menu": "a message box or menu opened (check snapshot)",
+    "lost": "the NPC left and no path to them followed",
+    "timeout": "timeout_s ran out ({seconds} s) with the NPC still leading",
+    "session-changed": "the game session changed (restart or reload)",
+    "error": "a call failed (see error)",
+}
+
+
+def quest_event_is(event, quest):
+    """A questStage event's `quest` (a form summary or an id string) against an editor id, name or hex id."""
+    value = event.get("quest")
+    names = [value] if not isinstance(value, dict) else [value.get(k) for k in ("editorID", "name", "formID", "id")]
+    return any(str(n).casefold().replace("0x", "") == quest.casefold().replace("0x", "") for n in names if n)
+
+
+class IdleTracker:
+    """How long a followed NPC has stood still. Still = within `radius` units of the spot where they paused, however
+    long the steps in between; a quest stage change (the tour moving on, a scene advancing) restarts the clock,
+    because an NPC who waits for the player while the quest is still progressing is not finished."""
+
+    def __init__(self, radius=60.0):
+        self.radius = radius
+        self.anchor = None
+        self.since = None
+
+    def update(self, pos, now, stage_changed=False):
+        """Feed the NPC's position; returns the seconds they have been idle (0 while moving or after a stage change)."""
+        if pos is None:
+            return 0.0
+        if self.anchor is None or math.dist(pos, self.anchor) > self.radius or stage_changed:
+            self.anchor, self.since = pos, now
+            return 0.0
+        return now - self.since
+
+
 async def start_nav(native, **params):
     """Nav.goto that heals a stale navigation: on "a navigation is running" (or a scripted walk holding the
     player) it cancels that and starts again once. Raises with the next step when it still cannot start."""
@@ -127,11 +166,33 @@ async def start_nav(native, **params):
     return await native("Nav.goto", retry_on_disconnect=False, **params)
 
 
-async def walk_to_goal(native, manager, goal, timeout_s, *, load_epoch=None, route="local", activate=False, run=False):
-    """Walk a reference or cell goal through load doors via Nav.goto and cancel on interruption."""
+def combat_stopped(walk):
+    """True when a walk_to_goal result ended because combat interrupted it."""
+    nav = walk.get("navigation") or {}
+    blob = " ".join(str(x) for x in (walk.get("reason"), nav.get("reason"), nav.get("error"), nav.get("interruption")) if x)
+    return not walk.get("ok") and "combat" in blob.casefold()
+
+
+async def combat_report(native, radius=3000):
+    """Who is fighting the player right now: the hostiles (nearest first), player health, for a reply that hands the
+    decision to the caller (combat_fight, flee, or go on)."""
+    out = {}
+    with suppress(GameError):
+        state = await native("Combat.state", radius=radius, limit=5)
+        out["hostiles"] = [{k: h.get(k) for k in ("refID", "name", "distance", "level", "targetsPlayer") if k in h}
+                           | {"healthPct": (h.get("health") or {}).get("pct")} for h in state.get("hostiles", [])]
+        out["hostileTotal"] = state.get("hostileTotal")
+        out["playerHealthPct"] = ((state.get("player") or {}).get("health") or {}).get("pct")
+    return out
+
+
+async def walk_to_goal(native, manager, goal, timeout_s, *, load_epoch=None, route="local", activate=False, run=False,
+                       on_combat="stop"):
+    """Walk a reference or cell goal through load doors via Nav.goto and cancel on interruption. on_combat is the
+    Nav.goto policy (stop = end the walk with a combat reason, see combat_stopped; fight, pause, ignore)."""
     session = manager.session_id
     deadline = time.monotonic() + timeout_s
-    trip = await start_nav(native, goal=goal, route=route, run=run, onCombat="stop",
+    trip = await start_nav(native, goal=goal, route=route, run=run, onCombat=on_combat,
                            onDialogue="stop", onMessageBox="stop", onMenu="stop", timeoutS=timeout_s,
                            loadEpoch=load_epoch, activate=True if activate else None)
     status = {}
@@ -698,21 +759,26 @@ def register(mcp, native, manager, dismiss_popup_sweep):
         return dumps(result)
 
     @mcp.tool()
-    async def follow_npc(npc: str, distance: float = 250, timeout_s: float = 300, idle_s: float = 20,
-                         stop_on_dialogue: bool = True, until: str | None = None) -> str:
+    async def follow_npc(npc: str, distance: float = 250, timeout_s: float = 300, idle_s: float = 45,
+                         stop_on_dialogue: bool = True, until: str | None = None,
+                         end_quest: str | None = None, end_stage: int | None = None) -> str:
         """Follow an NPC who leads (a tour, an escort, Faralda across the bridge) until they arrive or something
         happens. Walks after them through doors, keeping about `distance` units (100-1500) behind, and runs to
-        catch up when far behind. An NPC that pauses (waits for you, plays an idle) is followed again when they
-        move on: it stops with npc-stopped only after they stayed within 60 units of one spot for idle_s seconds
-        (default 20; 2-120) with you close. Other stops: dialogue (a conversation opened, e.g. a forced greeting;
-        speaker named), scene-started (they entered a scene; scene and quest named), combat, menu (a message box
-        or menu opened), lost (they left and no path followed), error (a call failed; the message is in `error`),
-        or timeout. until="dialogue" or "scene" ignores npc-stopped and keeps following until that happens.
-        Reports where they stopped, your distance, quest stage changes seen on the way and the time taken. The
-        navigation is always cancelled on exit (navCleared) and a stale one left by an earlier call is cleared at
-        the start, so nav_goto works right after."""
-        if not 100 <= distance <= 1500 or not 5 <= timeout_s <= 900 or not 2 <= idle_s <= 120:
-            raise GameError("distance is 100-1500, timeout_s 5-900, idle_s 2-120")
+        catch up when far behind. An NPC that pauses (waits for you at a tour stop, plays an idle) is kept
+        company: while they stand still you close in to about 120 units (a tour that waits for the player to be
+        near moves on then) and follow again when they walk on. It stops with npc-stopped only when ALL hold: they
+        stayed within 60 units of one spot for idle_s seconds (default 45; 2-300), you are close, and no quest
+        stage changed in that time (a stage change restarts the idle clock). Other stops: dialogue (a conversation
+        opened, e.g. a forced greeting; speaker named), scene-started (they entered a scene; scene and quest
+        named), quest-stage (end_quest reached end_stage: pass the tour's quest, e.g. end_quest="MG01"
+        end_stage=50, to stop exactly at the tour's end), combat, menu (a message box or menu opened), lost (they
+        left and no path followed), error (a call failed; the message is in `error`), or timeout. until="dialogue"
+        or "scene" ignores npc-stopped and keeps following until that happens. Always reports `why` (one sentence:
+        what stopped the follow and what it saw), where they stopped, your distance, quest stage changes seen on
+        the way and the time taken. The navigation is always cancelled on exit (navCleared) and a stale one left
+        by an earlier call is cleared at the start, so nav_goto works right after."""
+        if not 100 <= distance <= 1500 or not 5 <= timeout_s <= 900 or not 2 <= idle_s <= 300:
+            raise GameError("distance is 100-1500, timeout_s 5-900, idle_s 2-300")
         if until not in (None, "dialogue", "scene", "stopped"):
             raise GameError("until is dialogue, scene or stopped")
         target, failure = await resolve_actor(native, manager, npc)
@@ -727,8 +793,9 @@ def register(mcp, native, manager, dismiss_popup_sweep):
         start_scene = (await native("Dialogue.ready", refID=ref)).get("scene") if manager.has_method("Dialogue.ready") else None
         nav_id = None
         goal_pos = None
-        anchor = None
-        still_since = None
+        idle = IdleTracker()
+        stage_cursor = cursor
+        last_stage_at = None
         last_pos = None
         path = 0.0
         lost_ticks = 0
@@ -778,22 +845,43 @@ def register(mcp, native, manager, dismiss_popup_sweep):
                 if pos and last_pos:
                     step = math.dist(pos, last_pos)
                     path += step if step < 2000 else 0
+                fresh, _lost = manager.events_since(stage_cursor)
+                stage_cursor = manager.event_total
+                stage_events = [e["data"] for e in fresh if e.get("type") == "questStage"]
+                if stage_events:
+                    last_stage_at = now
+                if end_quest and end_stage is not None:
+                    done = next((d for d in stage_events if quest_event_is(d, end_quest)
+                                 and (d.get("stage") or 0) >= end_stage), None)
+                    if done is None:
+                        with suppress(GameError):
+                            current = (await native("Quest.get", editorID=end_quest)).get("stage")
+                            if current is not None and current >= end_stage:
+                                done = {"quest": end_quest, "stage": current}
+                    if done is not None:
+                        reason, extra["questStage"] = "quest-stage", done
+                        extra["why"] = f"{end_quest} reached stage {done.get('stage')}: the tour is over"
+                        break
                 # Still means: within 60 units of the spot where they paused, however long the steps in between.
-                if pos and (anchor is None or math.dist(pos, anchor) > 60):
-                    anchor, still_since = pos, None
-                elif pos:
-                    still_since = still_since or now
+                idle_for = idle.update(pos, now, stage_changed=bool(stage_events))
                 last_pos = pos
-                if (still_since and gap is not None and gap <= distance + 150 and now - still_since >= idle_s
+                if (idle_for and gap is not None and gap <= distance + 150 and idle_for >= idle_s
                         and until in (None, "stopped")):
                     reason = "npc-stopped"
+                    extra["why"] = (f"the NPC stood within 60 units of one spot for {idle_for:.0f} s (idle_s={idle_s:.0f}) "
+                                    f"with you {gap:.0f} away and no quest stage change"
+                                    + (f" since {now - last_stage_at:.0f} s ago" if last_stage_at else " seen")
+                                    + ". If the tour should go on, nudge it (talk_to the NPC) or follow again with a "
+                                      "larger idle_s / until=\"scene\".")
                     break
-                need_move = gap is None or gap > distance + 100
+                waiting = bool(idle_for) and idle_for >= 4  # they stand and (probably) wait for us: close in
+                near = 120 if waiting else distance
+                need_move = gap is None or gap > near + 100
                 moved_goal = goal_pos is None or (pos and math.dist(pos, goal_pos) > 200)
                 nav = await native("Nav.status", retry_on_disconnect=False)
                 active = nav.get("active") and (nav.get("nav") or {}).get("id") == nav_id
                 if need_move and (moved_goal or not active):
-                    trip = await start_nav(native, goal={"refID": ref, "radius": distance}, route="local",
+                    trip = await start_nav(native, goal={"refID": ref, "radius": near}, route="local",
                                            run=gap is None or gap > 800, onCombat="stop", onDialogue="stop",
                                            onMessageBox="stop", onMenu="stop",
                                            timeoutS=max(5, min(120, deadline - time.monotonic())))
@@ -823,7 +911,9 @@ def register(mcp, native, manager, dismiss_popup_sweep):
                 me = await native("Player.state")
         gap = (round(math.dist(final["pos"], me["pos"])) if final.get("pos") and me.get("pos")
                and final.get("sameSpace") else None)
-        return dumps({"ok": reason in ("npc-stopped", "dialogue", "scene-started"), "reason": reason, **extra,
+        extra.setdefault("why", FOLLOW_WHY.get(reason, reason).format(
+            speaker=extra.get("speaker"), scene=extra.get("scene"), seconds=round(time.monotonic() - began)))
+        return dumps({"ok": reason in ("npc-stopped", "dialogue", "scene-started", "quest-stage"), "reason": reason, **extra,
                       "npc": {"refID": ref, "name": target.get("name"), "cell": final.get("cell"), "pos": final.get("pos")},
                       "distance": gap, "npcPathLength": round(path), "questStages": stages,
                       "seconds": round(time.monotonic() - began, 1)})

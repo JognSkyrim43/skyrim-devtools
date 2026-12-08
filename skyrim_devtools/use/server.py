@@ -90,6 +90,15 @@ FAREWELL = re.compile(r"^\W*(goodbye|bye|farewell|leave|never ?mind|exit|end con
                       r"see you|later|back)\b", re.IGNORECASE)
 
 
+def pick_next_topic(shown, picked):
+    """The topic until_topic steps through: not a farewell, never one already picked (by text, case-insensitive),
+    unseen (neverSaid) ones first, else the first in list order. None when no new topic is left. Pure, for tests."""
+    taken = {str(p).casefold().strip() for p in picked}
+    fresh = [t for t in shown if not FAREWELL.match(str(t.get("text") or ""))
+             and str(t.get("text") or "").casefold().strip() not in taken]
+    return next((t for t in fresh if t.get("neverSaid")), fresh[0] if fresh else None)
+
+
 def dumps(value):
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
@@ -1491,7 +1500,7 @@ def build_server(manager, recorder=None, board=None):
     @mcp.tool()
     async def dialogue_advance_until(until: str = "choice", skip: bool = True, timeout_s: float = 60,
                                      max_rounds: int = 80, since: int | None = None, until_topic: str | None = None,
-                                     max_picks: int = 6) -> str:
+                                     max_picks: int = 6, exclude_topics: list[str] | None = None) -> str:
         """Let a conversation chain run and collect every spoken line (subtitle) until it needs an answer or
         ends, in one call. It stops when topics are selectable (stopped=choice, topics with 0-based index for
         dialogue_select) or when the conversation closes (stopped=end). until=end is the same (a pick is the only
@@ -1502,8 +1511,11 @@ def build_server(manager, recorder=None, board=None):
         after dialogue_select / dialogue_start, or after a talk_to that left one open. until_topic="[VN]"
         (case-insensitive substring) is for greeting chains that hide a topic behind a few answers: whenever it stops
         at topics and none matches, it picks the first topic that is not a farewell (Goodbye, Bye, Farewell, Leave,
-        Nevermind, ...) and keeps going, up to max_picks times (1-12); the picks are listed in `picks`. It stops at
-        the matching topic (`matched` = its 0-based index)."""
+        Nevermind, ...) and keeps going, up to max_picks times (1-12); the picks are listed in `picks`. It never
+        picks the same topic twice (repeatable topics such as "What is this place?" come back every round), prefers
+        topics never said before, and skips `exclude_topics` (texts). When no new topic is left it stops with
+        stopped=no-new-topic, the topics and the picked list (`picks`). It stops at the matching topic (`matched`
+        = its 0-based index)."""
         if until not in ("choice", "end"):
             raise GameError("until is choice or end")
         if not 1 <= timeout_s <= 300 or not 1 <= max_rounds <= 500 or not 1 <= max_picks <= 12:
@@ -1544,8 +1556,10 @@ def build_server(manager, recorder=None, board=None):
                         if hit is not None:
                             matched = hit.get("index")
                         else:
-                            step = next((t for t in shown if not FAREWELL.match(str(t.get("text") or ""))), None)
-                            if step is not None and len(picks) < max_picks:
+                            step = pick_next_topic(shown, picks + list(exclude_topics or []))
+                            if step is None:
+                                stopped = "no-new-topic"
+                            elif len(picks) < max_picks:
                                 await native("Dialogue.select", index=step.get("index"), retry_on_disconnect=False)
                                 picks.append(step.get("text"))
                                 stopped = None
@@ -1573,12 +1587,15 @@ def build_server(manager, recorder=None, board=None):
                                   "fromState": True})
                     reply_note = "no new subtitles after the cursor; the line is the last one dialogue_state reports"
         manager.dialogue_mark = {"session": manager.session_id, "cursor": cursor}
-        out = {"ok": stopped in ("choice", "end", "submenu"), "stopped": stopped, "lines": lines, "rounds": rounds,
+        out = {"ok": stopped in ("choice", "end", "submenu", "no-new-topic"), "stopped": stopped, "lines": lines, "rounds": rounds,
                "status": last.get("status"), "speaker": last.get("speaker"), "topics": topics, "cursor": cursor,
                "elapsedS": round(time.monotonic() - began, 1)}
         if wanted_topic:
             out.update(picks=picks, matched=matched)
-            if matched is None and stopped == "choice":
+            if stopped == "no-new-topic":
+                out["hint"] = (f"no topic matching {until_topic!r} and every other topic was already picked ({len(picks)} picks, "
+                               "listed in picks): pick one yourself (dialogue_select) or close the conversation")
+            elif matched is None and stopped == "choice":
                 out["hint"] = f"no topic matching {until_topic!r} after {len(picks)} picks: check the topics, or raise max_picks"
         if reply_note:
             out["note"] = reply_note
@@ -1921,7 +1938,8 @@ def build_server(manager, recorder=None, board=None):
         Interruptions are handled per policy and reported as navInterrupted/navResumed events: on_combat flee
         (default: keep to the route at a sprint), fight (draw, attack the nearest enemy, then resume), stop or
         ignore; on_dialogue close (default; Cancel, then hide, then the last topic for forced greetings), stop or
-        wait; on_message_box firstButton (default), stop or wait; on_menu close (default), stop or wait. Loading,
+        wait; on_combat "resume" stops the trip when a fight starts and lets nav_wait carry on to the goal once no
+        hostile is left (reply lists resumedAfterCombat); on_message_box firstButton (default), stop or wait; on_menu close (default), stop or wait. Loading,
         knockdown and paralysis are waited out; death fails the trip. A trip resumes from wherever the player is
         once the interruption clears.
         invulnerable: true turns on god mode for the trip and restores it after. via: [[x,y,z], ...] waypoints; route: "global",
@@ -1941,6 +1959,9 @@ def build_server(manager, recorder=None, board=None):
                       onCombat=on_combat, onDialogue=on_dialogue, onMessageBox=on_message_box,
                       onMenu=on_menu, invulnerable=invulnerable, via=via, route=route,
                       activate=True if activate else None, stuck=stuck)
+        if on_combat == "resume":
+            params["onCombat"] = "stop"  # the trip ends on combat; nav_wait resumes it once the enemies are dead
+        manager.last_nav = {"session": manager.session_id, "params": dict(params), "resumes": 0}
         if replace:
             return dumps(await flows.start_nav(native, **params))
         return dumps(await native("Nav.goto", **params))
@@ -1961,11 +1982,14 @@ def build_server(manager, recorder=None, board=None):
         return dumps(await native("Nav.status"))
 
     @mcp.tool()
-    async def nav_wait(timeout_s: float = 120, poll_s: float = 2) -> str:
+    async def nav_wait(timeout_s: float = 120, poll_s: float = 2, resume_after_combat: bool = True) -> str:
         """Block until the running navigation ends (arrived/failed/cancelled) or timeout_s (max 300)
         passes; returns the final summary or the current status; a trip that ended stuck has "error": "stuck" and
         the details under "stuck" (reason, pos, facingDeg, blockers). Call again to keep waiting. A cell load
-        (the game cannot answer for a while) counts as progress: that time is not counted against timeout_s."""
+        (the game cannot answer for a while) counts as progress: that time is not counted against timeout_s.
+        A trip that ended because combat stopped it (on_combat stop/resume) is restarted toward the same goal
+        (up to 3 times, `resumedAfterCombat`) once no hostile is left, unless resume_after_combat=false; while an
+        enemy lives it returns the trip's result with `combat` (the hostiles) and a hint instead of walking on."""
         began = time.monotonic()
         loading_s = 0.0
         timeout_s = min(max(timeout_s, 1), 300)
@@ -1981,6 +2005,20 @@ def build_server(manager, recorder=None, board=None):
                 continue
             if not status.get("active"):
                 last = status.get("last") or {}
+                saved = getattr(manager, "last_nav", None)
+                blob = " ".join(str(last.get(k)) for k in ("reason", "error", "interruption") if last.get(k)).casefold()
+                if resume_after_combat and last.get("state") == "failed" and "combat" in blob and saved                         and saved.get("session") == manager.session_id:
+                    report = await flows.combat_report(native)
+                    if not report.get("hostileTotal") and saved["resumes"] < 3:
+                        saved["resumes"] += 1
+                        await flows.start_nav(native, **saved["params"])
+                        continue
+                    if report.get("hostileTotal"):
+                        return dumps({"done": True, **last, "combat": report, "resumedAfterCombat": saved["resumes"],
+                                      "hint": "combat stopped the trip and an enemy is alive: combat_fight, then "
+                                              "nav_goto again (or nav_wait: it resumes once nothing hostile is left)"})
+                if saved and saved.get("resumes") and not last.get("stuck"):
+                    return dumps({"done": True, "resumedAfterCombat": saved["resumes"], **last})
                 if last.get("stuck"):
                     return dumps({"done": True, "error": "stuck", **last})
                 return dumps({"done": True, **last})

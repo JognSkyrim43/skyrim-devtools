@@ -7,9 +7,11 @@ agents that would otherwise spend a model turn per sword swing; every decision i
 
 import asyncio
 import json
+import math
 import time
+from contextlib import suppress
 
-from . import ranged
+from . import flows, ranged
 from .manager import GameError
 
 MELEE_REACH = 170.0
@@ -26,6 +28,69 @@ def blocks_play(menu):
     if "pausesGame" in menu or "usesMenuContext" in menu:
         return bool(menu.get("pausesGame") or menu.get("usesMenuContext"))
     return menu["name"] not in PASSIVE_MENUS
+
+
+STALL_ROUNDS = 2          # approach rounds without getting closer before the way is cleared
+NO_DAMAGE_ATTACKS = 5     # swings in reach that leave the target's health unchanged before the way is cleared
+MAX_CLEARS = 3
+
+
+def approach_stalled(history, gain=30.0, rounds=STALL_ROUNDS):
+    """True when the last `rounds` approach distances did not shrink by `gain` each (a closed door, a wall)."""
+    if len(history) <= rounds:
+        return False
+    recent = history[-(rounds + 1):]
+    return all(recent[i] - recent[i + 1] < gain for i in range(rounds))
+
+
+def pick_blocking_door(player_pos, target_pos, doors, reach=900.0):
+    """The closed, unlocked, non-teleport door most likely between the player and the target: near the player and
+    nearer the target than the player is. `doors` are {refID, pos, locked?, loadDoor?, open?}. Pure, for tests."""
+    best = None
+    base = math.dist(player_pos, target_pos)
+    for door in doors:
+        pos = door.get("pos")
+        if not pos or door.get("loadDoor") or door.get("locked") or door.get("open"):
+            continue
+        near_me = math.dist(player_pos, pos)
+        if near_me > reach or math.dist(pos, target_pos) >= base:
+            continue
+        if best is None or near_me < best[0]:
+            best = (near_me, door)
+    return best[1] if best else None
+
+
+async def clear_the_way(native, manager, target_ref):
+    """The approach does not close in on the target (a draugr behind a door, a gate): open the closed door that
+    stands between, then walk the Nav route to the target (the plugin plans through doors). Returns the steps."""
+    steps = []
+    me = await native("Player.state")
+    target = await native("Ref.get", refID=target_ref)
+    if not me.get("pos") or not target.get("pos") or not target.get("sameSpace", True):
+        return ["target not in this space"]
+    nearby = await native("World.nearby", radius=900, types=["door"], limit=12)
+    doors = []
+    for ref in nearby.get("refs", []):
+        info = dict(ref)
+        if not info.get("pos"):
+            with suppress(Exception):
+                info["pos"] = (await native("Ref.get", refID=ref["refID"])).get("pos")
+        with suppress(Exception):
+            state = (await native("World.inspect", refID=ref["refID"], nodes=False, graph=False)).get("open")
+            info["open"] = state in ("open", "opening")
+        doors.append(info)
+    door = pick_blocking_door(me["pos"], target["pos"], doors)
+    if door is None:
+        locked = [d for d in doors if d.get("locked") and d.get("pos") and math.dist(me["pos"], d["pos"]) < 500]
+        steps.append("no closed door between" + (f" ({len(locked)} locked door(s) near)" if locked else ""))
+    else:
+        walk = await flows.walk_to_goal(native, manager, {"refID": door["refID"], "radius": 90}, 10, activate=True,
+                                        on_combat="ignore")
+        steps.append(f"opened door {door['refID']}" if walk.get("ok") else f"door {door['refID']}: {walk.get('reason')}")
+        await asyncio.sleep(0.8)
+    walk = await flows.walk_to_goal(native, manager, {"refID": target_ref, "radius": 130}, 8, on_combat="ignore")
+    steps.append("walked toward the target" if walk.get("ok") else f"walk to target: {walk.get('reason')}")
+    return steps
 
 
 def dumps(value):
@@ -237,7 +302,9 @@ def register(mcp, native, manager):
         returns outcome "retreated" (health low, no way to heal) so you can flee with nav_goto or rest.
         It also judges the fight (enemy levels and health against yours, and trades lost so far) and returns outcome
         "outmatched" with `assessment` before it loses, at the start or mid-fight; stand_ground=true fights on
-        regardless. A target it cannot walk to (higher with no navmesh path) is shot with a bow when one is carried
+        regardless. When the approach stops closing in (a draugr behind a door) or swings in reach leave the target's
+        health unchanged, it opens the closed door in between and walks the Nav route to the target (up to 3 tries,
+        listed in `clearWay`), then returns outcome "blocked" with `assessment` and `advice` instead of looping. A target it cannot walk to (higher with no navmesh path) is shot with a bow when one is carried
         (see combat_shoot), otherwise it returns outcome "unreachable"; style ranged always shoots. With no healing
         potion and no healing spell it warns at the start (`warnings`, also a `warning` event for events_drain) instead
         of finding out when health runs low. Returns what happened per round summarised, plus your lowest health. Use
@@ -257,6 +324,7 @@ def register(mcp, native, manager):
             healers = []
         have_potion = True
         ranged_memory = {}
+        approach_history, target_hp, swings, clears, clear_notes = [], None, 0, 0, []
         unreachable_advice = None
         warnings = []
         potion_count = None
@@ -302,6 +370,32 @@ def register(mcp, native, manager):
             if action == "done":
                 log.append(arg)
                 break
+            if action in ("approach", "attack") and hostiles:
+                chosen = next((h for h in hostiles if h.get("chosen")), hostiles[0])
+                hp = (chosen.get("health") or {}).get("pct", 100)
+                if action == "approach":
+                    approach_history.append(arg)
+                    approach_history = approach_history[-6:]
+                    stalled = approach_stalled(approach_history)
+                else:
+                    approach_history = []
+                    swings = swings + 1 if hp == target_hp else 0
+                    stalled = swings >= NO_DAMAGE_ATTACKS
+                target_hp = hp
+                if stalled and style not in CASTER_STYLES:
+                    if clears >= MAX_CLEARS:
+                        assessment = (f"{chosen.get('name')} at {chosen.get('distance', 0):.0f} units cannot be reached or hurt after {clears} "
+                                      "tries to open the way (door locked, barrier, or it stands behind geometry)")
+                        log.append("blocked")
+                        unreachable_advice = ("it is not reachable on foot: shoot it (combat_shoot), cast at it, leave it "
+                                              "(it keeps the combat flag; go_to_location on_combat=ignore) or take another route")
+                        break
+                    clears += 1
+                    steps = await clear_the_way(native, manager, chosen["refID"])
+                    log.append("clear-way")
+                    clear_notes.extend(steps)
+                    approach_history, swings = [], 0
+                    continue
             if action in ("approach", "attack") and style not in CASTER_STYLES:
                 # a target that cannot be walked to (a bridge above, no navmesh path) is shot or reported
                 step = await ranged.fight_step(native, manager, state, ranged_memory, number, force=style == "ranged")
@@ -369,6 +463,8 @@ def register(mcp, native, manager):
             result["healingPotions"] = potion_count
         if warnings:
             result["warnings"] = warnings
+        if clear_notes:
+            result["clearWay"] = clear_notes
         if assessment:
             result["assessment"] = assessment
         if ranged_memory.get("shots"):
