@@ -162,6 +162,22 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                                     "OStim VN checks do not need the console selection when cast=nearby.") from error
             await asyncio.sleep(0.5)
 
+    def dev_commands_off():
+        """One line when OStimVN.ini has [Dev] Commands = 0 (the host reports the file; None when unknown or on)."""
+        report = getattr(manager.host, "osv_status", None)
+        try:
+            status = report() if report else None
+        except (OSError, ValueError):
+            return None
+        if status and status.get("devCommands") is False:
+            return (f"OStim VN dev commands are off: set Commands = 1 under [Dev] in {status.get('devIni')} "
+                    "and restart the game (this tool does not edit your ini)")
+
+    def no_answer(operation):
+        off = dev_commands_off()
+        return {"ok": False, "reason": "dev-commands-disabled" if off else "osv-call-result-timeout",
+                "operation": operation, **({"hint": off} if off else {})}
+
     async def console_result(command, operation, parse, timeout_s, selection=None, selection_out=None,
                              check_popup=None, retry_grace=None, load_epoch=None):
         log = getattr(manager.host, "ostim_log_path", None) or manager.config.get("ostimLog")
@@ -213,12 +229,12 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                 now = time.monotonic()
                 transition = getattr(parse, "transition", None)
                 if retry_grace is not None and not transition and now - began >= retry_grace:
-                    return {"ok": False, "reason": "osv-call-result-timeout", "operation": operation}
+                    return no_answer(operation)
                 remaining = deadline - now
                 if remaining <= 0:
                     if transition:
                         return {**transition, "kind": "transition-timeout"}
-                    return {"ok": False, "reason": "osv-call-result-timeout", "operation": operation}
+                    return no_answer(operation)
                 if check_popup and now >= next_popup_check:
                     await check_popup()
                     next_popup_check = time.monotonic() + 0.75
@@ -931,7 +947,7 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                                 raise
                             moved_by_ref[ref] = {"refID": ref, "ready": False, "arrived": False, "error": str(error)}
                     result["moved"][character] = moved_by_ref[ref]
-                completed = all(move["ready"] and (not hold or move.get("held")) for move in moved_by_ref.values())
+                completed = all(move.get("ready") and (not hold or move.get("held")) for move in moved_by_ref.values())
                 return json.dumps({**result, "ok": completed,
                                    **({} if completed else {"reason": "cast-not-ready"})})
             finally:

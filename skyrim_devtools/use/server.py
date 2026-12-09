@@ -18,7 +18,7 @@ from mcp.server.fastmcp import FastMCP, Image
 
 from . import admission, capture, combat, flows, lecture, modtest, ostim, perception, places, player_mode, playtest, profile_tools, saves, spellcast, vanilla, winshot
 from .alerts import AlertBoard
-from .focus import focus_game
+from .focus import focus_game, focus_status_now
 from .manager import STUCK_CODE, GameError, GameManager, input_ready, plugin_report
 from .timeline import Recorder
 
@@ -381,18 +381,37 @@ def build_server(manager, recorder=None, board=None):
 
     @mcp.tool()
     async def game_start(headless: bool = True, save: str | None = None, setup: list[str] | None = None,
-                         playtest_mode: bool | None = None) -> str:
+                         playtest_mode: bool | None = None, language: str | None = None) -> str:
         """Launch Skyrim on the test PC and connect (30-90 s). headless=true renders no window.
         Optionally load `save` (a name from list_saves, no extension) and wait until the world is playable.
         Reuses a running game: its status is returned and, with `save`, that save is loaded in the same
         process (a few seconds instead of a relaunch). `setup` runs console commands after the load, as
         console_batch does. A crashed game is reported by game_status/any tool; call game_start again to
         relaunch. playtest_mode=false skips optional mod overrides on hosts that support them; omission uses the
-        host default. Use game_launch_plan to inspect the profile and overrides before launching."""
+        host default. Use game_launch_plan to inspect the profile and overrides before launching.
+        language (auto, en, ru, ...): OStim VN's dialogue language for this launch, as test_language sets it (restored
+        when the game exits); needs a launch, so it is refused while a game runs. The reply's `ostimVn` says the language
+        the game will use and whether `[Dev] Commands = 1` is on in OStimVN.ini (`warnings` names the file when not)."""
         launching = not manager.alive
+        if language is not None:
+            if not launching:
+                raise GameError("language applies at launch only: game_stop, then game_start with language")
+            setter = getattr(manager.host, "set_osv_language", None)
+            if setter is None:
+                raise GameError("this host cannot override OStim VN's language; set it in the MCM")
+            setter(language)
         if launching:
             board.forget_native()
         status = await manager.start(headless=headless, save=save, playtest_mode=playtest_mode)
+        report = getattr(manager.host, "osv_status", None)
+        if report:
+            with contextlib.suppress(OSError, ValueError):
+                osv = report()
+                status["ostimVn"] = osv
+                if osv.get("devCommands") is False:
+                    status.setdefault("warnings", []).append(
+                        f"OStim VN dev commands are off: set Commands = 1 under [Dev] in {osv.get('devIni')} "
+                        "(vn_state and the other VN tools need it), then restart the game")
         if launching:
             await sync_alerts()
         if setup:
@@ -442,7 +461,14 @@ def build_server(manager, recorder=None, board=None):
             raise GameError("game_focus runs on the game PC: start the MCP server there, or bring the window forward by hand")
         deadline = time.monotonic() + max(0.0, min(timeout_s, 5.0))
         while True:
+            if (already := focus_status_now()) and already["ok"]:
+                return dumps(already)
             state = await focus_game()
+            if state.get("reason") in ("focus-timeout", "focus-failed") and (already := focus_status_now()):
+                # the helper child was slow, but the window may have the foreground anyway (input works then)
+                if already["ok"]:
+                    return dumps({**already, "note": f"helper {state['reason']}; the window is in front"})
+                state = {**state, "foregroundTitle": already.get("foregroundTitle")}
             if state["ok"] or state.get("reason") in ("not-responding", "no-window") or time.monotonic() >= deadline:
                 return dumps(state)
             await asyncio.sleep(0.3)
@@ -864,14 +890,42 @@ def build_server(manager, recorder=None, board=None):
 
     @mcp.tool()
     async def travel_to_ref(ref_id: str, tolerance: float = 128, timeout_s: float = 60,
-                            allow_unloaded: bool = False) -> str:
+                            allow_unloaded: bool = False, cell: str | None = None) -> str:
         """Teleport to a hex reference ID and wait for its cell and position (tolerance in game units).
         Reports the destination and last player reading on timeout. Refuses (reason far-exterior-target) a
         reference in an exterior that is not loaded, because a teleport there can drop the player through the
         ground, kill them and make Skyrim reload the last save; use go_to_location / a door, walk, or
         allow_unloaded=true. If a save load happens during the trip the reply says so (reason save-reloaded,
-        loadEpochBefore/After) instead of looking like a slow arrival."""
-        target = await native("Ref.get", refID=ref_id)
+        loadEpochBefore/After) instead of looking like a slow arrival.
+        A reference that is not loaded at all (error -32010: its cell is not in memory, the game cannot see it) needs
+        `cell`, the editor ID of its parent cell: the player goes there first (coc), then to the reference. Without
+        `cell` the reply says so and does not move."""
+        try:
+            target = await native("Ref.get", refID=ref_id)
+        except GameError as error:
+            if error.rpc_code != -32010:
+                raise
+            if not cell:
+                return dumps({"ok": False, "arrived": False, "reason": "ref-not-loaded", "refID": ref_id,
+                              "hint": ("the game has no loaded object for this reference (its cell is not in memory), so its "
+                                       "position and cell are unknown. Pass cell=<editor ID of its parent cell> (travel_to_ref "
+                                       "then does coc to the cell and moves to the reference), or go_to_location / center_on_cell "
+                                       "to the area first.")})
+            entered = await flows.enter_cell(native, manager, {"editorID": cell}, timeout_s)
+            if not entered["ok"]:
+                return dumps({"ok": False, "arrived": False, "reason": "cell-entry-failed", "refID": ref_id,
+                              "cell": entered, "hint": "center_on_cell could not reach that cell; check its editor ID"})
+            try:
+                target = await native("Ref.get", refID=ref_id)
+            except GameError as again:
+                if again.rpc_code != -32010:
+                    raise
+                return dumps({"ok": False, "arrived": False, "reason": "ref-not-in-cell", "refID": ref_id,
+                              "enteredCell": entered,
+                              "hint": f"the player is in {cell} but the reference is still not there: wrong cell for this "
+                                      "reference, or it was deleted/disabled. The player was left in the cell."})
+            result = await travel_to_target({**target, "refID": ref_id}, tolerance, timeout_s, allow_unloaded)
+            return dumps({**result, "enteredCell": entered})
         return dumps(await travel_to_target({**target, "refID": ref_id}, tolerance, timeout_s, allow_unloaded))
 
     @mcp.tool()
@@ -890,7 +944,7 @@ def build_server(manager, recorder=None, board=None):
         if target is None:
             return dumps({"ok": False, "npc": npc, **failure, "hint": flows.not_found_hint(npc, failure)})
         if mode == "teleport":
-            trip = await flows.teleport_near(native, manager, target, offset, timeout_s, close_greeting)
+            trip = await flows.teleport_near_resolved(native, manager, target, offset, timeout_s, close_greeting)
         else:
             trip = await flows.walk_to_goal(native, manager, {"refID": target["refID"], "radius": max(150, offset)},
                                             timeout_s)
@@ -955,7 +1009,7 @@ def build_server(manager, recorder=None, board=None):
                 return {**move, "arrived": arrived, "distance": distance, "ready": arrived and ready["ready"],
                         "readiness": ready, **({} if arrived else {"reason": "actor-moved-away"})}
             if remaining <= 0:
-                return {**move, "arrived": False, "reason": "destination-not-reached", "actor": state}
+                return {**move, "arrived": False, "ready": False, "reason": "destination-not-reached", "actor": state}
             await asyncio.sleep(min(0.15, remaining))
 
     @mcp.tool()
@@ -2115,11 +2169,14 @@ def build_server(manager, recorder=None, board=None):
                        sprint: bool | None = None, on_combat: str | None = None, on_dialogue: str | None = None,
                        on_message_box: str | None = None, on_menu: str | None = None,
                        invulnerable: bool | None = None, via: list | None = None, route: str | None = None,
-                       activate: bool | None = None, stuck: dict | bool | None = None, replace: bool = True) -> str:
+                       activate: bool | None = None, stuck: dict | bool | None = None, replace: bool = True,
+                       quest: str | None = None) -> str:
         """Start walking the player to a goal in the background (Nav.goto); returns at once. goal is one of
         {"refID": "0001A2B3"}, {"x":..,"y":..,"z":..}, {"cell": "<editor id>"}, {"place": "Riverwood"} (a
         location name or id from nav_places), {"questTarget": "<quest editor id, id or name>"} (where the compass
-        marker points, see quest_targets; "" takes any running quest) or {"near": "<refID>", "radius": 300}; a plain placed ref id string means {"refID": ...}. activate: true
+        marker points, see quest_targets; "" takes the first running quest, the tracked one first, and the reply's questUsed
+        says which; prefer the `quest` argument: the quest's editor id or hex form id, refused when it is unknown or
+        a partial name matches several quests; questUsed reports the quest, objective and alias walked to) or {"near": "<refID>", "radius": 300}; a plain placed ref id string means {"refID": ...}. activate: true
         stops within activation reach of a reference goal (90 units unless the goal gives a radius) and activates it
         (open the door, talk to the NPC). Time spent in loading screens does not count against timeout_s. After a
         door into an exterior the trip prefers the long-range route, and the door just used is not taken back.
@@ -2146,6 +2203,7 @@ def build_server(manager, recorder=None, board=None):
         "progressGain": 100, "doorRepeat": 2, "doorWindowS": 60}, or false to turn it off. replace (default true)
         cancels a navigation that is still running (or left behind by a tool) and starts this one; false refuses."""
         goal = flows.goal_dict(goal)
+        goal, quest_used = await flows.pin_quest_goal(native, goal, quest)
         if player.enabled:
             on_dialogue = on_dialogue or "stop"
             on_message_box = on_message_box or "stop"
@@ -2159,9 +2217,10 @@ def build_server(manager, recorder=None, board=None):
         if on_combat == "resume":
             params["onCombat"] = "stop"  # the trip ends on combat; nav_wait resumes it once the enemies are dead
         manager.last_nav = {"session": manager.session_id, "params": dict(params), "resumes": 0}
-        if replace:
-            return dumps(await flows.start_nav(native, **params))
-        return dumps(await native("Nav.goto", **params))
+        started = await flows.start_nav(native, **params) if replace else await native("Nav.goto", **params)
+        if quest_used and isinstance(started, dict):
+            started = {**started, "questUsed": quest_used}
+        return dumps(started)
 
     @mcp.tool()
     async def nav_plan(ref_id: str | None = None, x: float | None = None, y: float | None = None,

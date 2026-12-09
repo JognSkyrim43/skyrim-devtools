@@ -498,6 +498,82 @@ async def teleport_near(native, manager, target, offset, timeout_s, close_greeti
     return out
 
 
+async def enter_cell(native, manager, cell, timeout_s):
+    """coc to a cell (a DescribeCell dict) so the actors and references in it load at their real positions."""
+    editor = (cell or {}).get("editorID")
+    if not editor or not re.fullmatch(r"[A-Za-z0-9_]{1,128}", editor):
+        return {"ok": False, "reason": "cell-has-no-editor-id", "cell": cell}
+    result = await manager.call("World.centerOnCell", timeout=185, retry_on_disconnect=False, cell=editor)
+    arrival = await wait_for_arrival(manager, result.get("destination") or cell, editor, timeout_s)
+    return {"ok": bool(arrival.get("arrived")), "cell": editor, "reason": arrival.get("reason")}
+
+
+async def teleport_near_resolved(native, manager, target, offset, timeout_s, close_greeting=True):
+    """teleport_near, and when the NPC is not where its saved position says (npc-not-here: its cell was not loaded)
+    go to the NPC's cell first, look the NPC up again at its loaded position and teleport once more."""
+    trip = await teleport_near(native, manager, target, offset, timeout_s, close_greeting)
+    if trip.get("reason") != "npc-not-here":
+        return trip
+    entered = await enter_cell(native, manager, target.get("cell"), timeout_s)
+    if not entered["ok"]:
+        return {**trip, "enteredCell": entered}
+    again = await refresh_target(native, manager, target)
+    retry = await teleport_near(native, manager, again, offset, timeout_s, close_greeting)
+    retry["enteredCell"] = entered
+    if not retry.get("ok"):
+        retry["hint"] = ("went to the NPC's cell (%s) and the NPC is still not there: it is somewhere else now "
+                         "(a travelling or scheduled NPC). Look it up with travel_to_npc / quest_targets, or wait." %
+                         entered["cell"])
+    return retry
+
+
+def quest_goal_summary(reply, wanted):
+    """The quests a Quest.targets reply names, for an explicit quest choice: (editor-or-form id, first entry per
+    quest). A wanted text that is not an editor id or form id can match several quests; the caller refuses then."""
+    seen = {}
+    for entry in reply.get("targets", []):
+        seen.setdefault(entry.get("quest") or entry.get("formID"), entry)
+    return seen
+
+
+async def pin_quest_goal(native, goal, quest=None):
+    """For a questTarget goal: resolve which quest and alias the compass walk will use and pin the goal to that quest's
+    editor id, so it never follows another running quest. Returns (goal, info); info says quest, objective, alias."""
+    if "questTarget" not in goal and not quest:
+        return goal, None
+    if quest and set(goal) - {"questTarget", "radius", "trackedOnly"}:
+        raise GameError("quest applies to a questTarget goal, not to refID/cell/place goals")
+    wanted = (quest or goal.get("questTarget") or "")
+    wanted = wanted.strip() if isinstance(wanted, str) else ""
+    try:
+        reply = await native("Quest.targets", quest=wanted or None, limit=50)
+    except GameError as error:
+        if error.rpc_code == -32010 and wanted:
+            raise GameError(f"no quest matches {wanted!r}: pass the quest's editor id or hex form id "
+                            "(quest_active / quest_find list them)") from error
+        raise
+    found = quest_goal_summary(reply, wanted)
+    if not found:
+        raise GameError("no quest marker to walk to" + (f" for {wanted!r}" if wanted else "") +
+                        ": quest_targets shows what the compass points at")
+    if not wanted:
+        first = next(iter(found.values()))
+        info = {"implicit": True, "quest": first.get("quest"), "alias": first.get("alias"),
+                "objective": first.get("objective"), "text": first.get("text"),
+                "otherQuests": [q for q in found if q != first.get("quest")][:8]}
+        if info["otherQuests"]:
+            info["hint"] = ("questTarget \"\" takes the first running quest (the tracked one first); pass quest=<editor id> "
+                            "to choose")
+        return goal, info
+    if len(found) > 1:
+        raise GameError(f"{wanted!r} matches {len(found)} quests ({', '.join(map(str, found))}): "
+                        "pass the editor id or hex form id of one")
+    key, entry = next(iter(found.items()))
+    info = {"quest": entry.get("quest"), "formID": entry.get("formID"), "alias": entry.get("alias"),
+            "objective": entry.get("objective"), "text": entry.get("text")}
+    return {**goal, "questTarget": key}, info
+
+
 async def door_to_cell(native, cell, radius=8000, limit=40):
     """The load door near the player that leads into `cell` (a DescribeCell dict). Returns (door ref id, scanned),
     door None when no nearby door leads there; scanned lists what the doors lead to, for the error hint."""
@@ -833,7 +909,7 @@ def register(mcp, native, manager, dismiss_popup_sweep):
                         distance = target.get("distance")
                         far = target.get("cell") and (target.get("sameSpace") is False or not target.get("loaded"))
             if approach and far and travel == "teleport":
-                result["travel"] = await teleport_near(native, manager, target, 150, travel_timeout_s)
+                result["travel"] = await teleport_near_resolved(native, manager, target, 150, travel_timeout_s)
                 if not result["travel"]["ok"]:
                     return dumps({**result, "ok": False, "error": "could not teleport to the NPC"})
                 result["approached"] = True
@@ -842,7 +918,7 @@ def register(mcp, native, manager, dismiss_popup_sweep):
                                                       travel_timeout_s)
                 if not result["travel"]["ok"] and travel == "auto":
                     result["walkFailed"] = result["travel"]
-                    result["travel"] = await teleport_near(native, manager, target, 150, travel_timeout_s)
+                    result["travel"] = await teleport_near_resolved(native, manager, target, 150, travel_timeout_s)
                 if not result["travel"]["ok"]:
                     failed = result["travel"]
                     hint = failed.get("hint") or "try travel=teleport, or travel_to_ref with a door or marker near the NPC"

@@ -210,6 +210,19 @@ def focus_window(api=None, pid=None, sleep=time.sleep):
     return {**_state(api, hwnd), "method": method, **extra}
 
 
+def focus_status_now(api=None, pid=None):
+    """Who has the foreground right now, read in this process (a few user32 reads, no activation, nothing that can
+    block on the game). {"ok": True, "method": "already"} when the game window is in front; None when it cannot be read."""
+    try:
+        api = api or Win32()
+        hwnd = find_game_window(api, pid)
+        if hwnd is None:
+            return None
+        return {**_state(api, hwnd), **({"method": "already"} if api.foreground()[0] == hwnd else {})}
+    except Exception:
+        return None
+
+
 async def focus_game(pid=None, timeout=6.0):
     """focus_window in a child process: a window that stops answering can block the call, and a stuck child is
     killed instead of taking the MCP server down with it."""
