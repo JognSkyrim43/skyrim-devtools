@@ -58,6 +58,27 @@ namespace devtools
         return menu && menu->uiMovie && menu->uiMovie->IsAvailable("_root");
     }
 
+    std::string TopInteractionMenu(RE::UI& ui)
+    {
+        for (auto i = ui.menuStack.size(); i > 0; --i) {
+            const auto* menu = ui.menuStack[i - 1].get();
+            if (!menu) continue;
+            for (const auto& entry : ui.menuMap) {
+                if (entry.second.menu.get() != menu) continue;
+                const std::string name = entry.first.c_str();
+                // The VN and Magelight tracking menus can stay open without taking game input.
+                if (name == "OStimVNMenu" || name == "MagelightFocus" || name == "Cursor Menu" ||
+                    name == "HUD Menu" || name == "Fader Menu" || name == "Overlay Menu" ||
+                    name == "Overlay Interaction Menu" || name == "Mist Menu" || name == "Top Menu" ||
+                    name == "Loading Menu" || name == "Lock Picking Menu Backdrop") break;
+                if (ui.IsMenuOpen(name) && (menu->PausesGame() || menu->UsesMenuContext() || menu->Modal() ||
+                    name == "Dialogue Menu" || name == "Console")) return name;
+                break;
+            }
+        }
+        return {};
+    }
+
     bool Playable(RE::UI& ui)
     {
         if (!state::loadCompleted || !state::loadSucceeded || ui.IsMenuOpen("Main Menu") ||

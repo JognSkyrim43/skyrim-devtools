@@ -258,6 +258,7 @@ DEVTOOLS_MODULE(QuestCall)
         const char* function = nullptr;
         if (action == "active") function = "IsActive";
         else if (action == "watched") function = "WatchedScene";
+        else if (action == "stop") function = "Stop";
         else if (action == "resume") function = "Start";
         else if (action == "toggleWatch") function = "WatchToggle";
         else throw RpcError(code::invalidParams, "Unknown cinematic camera action");

@@ -127,6 +127,14 @@ process when available. Check `foreground=true` before sending input. An unrespo
 `reason=not-responding`. The helper sends no keys. `game_focus` requires the MCP server on the game PC.
 `Window.focus` in the plugin is read-only. The capture task uses `Restore-GameFocus` in `host.ps1`.
 
+**Backing up MO2 profiles.** Close MO2 and run this from the repository root. If MO2 keeps its profiles
+outside the instance directory, add `--profiles 'PATH_TO_PROFILES'`. The helper verifies relative paths
+and SHA-256 hashes before publishing the new backup directory.
+
+```powershell
+python .\tools\backup-mo2.py 'PATH_TO_MO2_INSTANCE' 'PATH_TO_NEW_BACKUP'
+```
+
 **Restoring a playtest folder.** With Skyrim and MO2 closed, run the following from the repository root, substituting
 the backup and the specific folder it replaces. The mirror removes files absent from the backup.
 

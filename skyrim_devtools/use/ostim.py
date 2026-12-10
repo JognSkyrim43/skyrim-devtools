@@ -125,6 +125,7 @@ class SceneLog:
             prefix = self.current["version"] + ":"
             if match[1].startswith(prefix):
                 self.current["beat"] = match[1][len(prefix):]
+                return self.current
         elif match := RUN.search(line):
             try:
                 identity = json.loads(match[2])
@@ -670,9 +671,10 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
         until=choice (default) stops when choices are on screen and returns them with their 1-based index
         (pick with vn_pick index=N); until=end advances to the story's end beat (it still stops at a choice,
         since only a pick can go on: stopped=choice); until=beat:<id> stops once that beat is showing.
-        read=true returns `lines` [{beat, speaker, text}] for every distinct line shown (read=false: only the
-        count). Beat IDs come from the overlay or the current run in OStimVN.log, with OSVCall vn-state as a
-        fallback. beats=false skips lookup unless stopping at a specific beat.
+        read=true returns `lines` [{beat, speaker, text}] for every distinct line shown. `beatSamples`
+        lists beat visits in order, including short automatic beats from the current run in OStimVN.log.
+        Without a readable log only visible beat IDs can be sampled (overlay or OSVCall vn-state).
+        beats=false skips lookup unless stopping at a specific beat.
         A lone Replay at the story's end stops with end:true, the Replay choice in `choices` and the panel still
         open (vn_pick index=1 replays; vn_next finish=true closes it). Otherwise at the end it returns `endBeat` and `cleanEnd`: panelClosed, menusClosed, threadEnded (OSVCall playing
         empty), actorsReleased (holds left by actor_relocate hold / osv_setup are released now, listed in
@@ -696,6 +698,7 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
         beat_failure = None
         log = getattr(manager.host, "ostim_log_path", None) or manager.config.get("ostimLog")
         tracker, offset, file_id = SceneLog(), 0, None
+        samples = []
         opened = False
         out = {"ok": True, "until": until}
 
@@ -704,11 +707,25 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
             return [{"index": i + 1, "text": text} for i, text in enumerate(options)]
 
         def finish(stopped, **extra):
+            if use_beats:
+                logged_beat()
+                out["beatSamples"] = samples
             out.update(stopped=stopped, steps=steps, lineCount=count, beat=beat, story=story,
                        elapsedS=round(time.monotonic() - began, 1), **extra)
             if read:
                 out["lines"] = lines
             return out
+
+        def sample(story_id, version_id, beat_id, source, *, visit=False):
+            if not beat_id:
+                return
+            previous = samples[-1] if samples else {}
+            same = previous.get("beat") == beat_id and previous.get("version") in (None, version_id)
+            if not same or (visit and previous.get("source") == "log"):
+                samples.append({"story": story_id, "version": version_id, "beat": beat_id,
+                                "step": steps, "source": source})
+            elif visit:
+                previous.update(story=story_id, version=version_id, source=source)
 
         def logged_beat():
             nonlocal tracker, offset, file_id
@@ -717,13 +734,16 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                     with Path(log).open("rb") as handle:
                         info = os.fstat(handle.fileno())
                         identity = (info.st_dev, info.st_ino)
-                        if identity != file_id or info.st_size < offset:
+                        seed = identity != file_id or info.st_size < offset
+                        if seed:
                             tracker, offset, file_id = SceneLog(), 0, identity
                         handle.seek(offset)
                         for raw in handle:
                             if not raw.endswith(b"\n"):
                                 break
-                            tracker.feed(raw.decode("utf-8", errors="replace"), offset)
+                            visit = tracker.feed(raw.decode("utf-8", errors="replace"), offset)
+                            if visit and not seed and not visit.get("threadEnded"):
+                                sample(visit["story"], visit["version"], visit["beat"], "log", visit=True)
                             offset += len(raw)
                 except OSError:
                     return None
@@ -731,6 +751,9 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                 if current and tracker.overlay and not current.get("threadEnded") and current.get("beat"):
                     return current
             return None
+
+        if use_beats and (initial := logged_beat()):
+            sample(initial["story"], initial["version"], initial["beat"], "log")
 
         while True:
             shown = await overlay_call(native, wait_s if not opened else 1.5, action="read")
@@ -743,11 +766,15 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                 return json.dumps(finish("panel-closed", endBeat=beat, cleanEnd=cleaned))
             opened = True
             moving = shown.get("busy") or shown.get("reason") == "director-busy"
+            current = logged_beat() if use_beats else None
             if use_beats and not moving:
                 if shown.get("beatId"):
                     story, beat = shown.get("storyId"), shown["beatId"]
-                elif current := logged_beat():
+                    if not current or current["beat"] == beat or not samples:
+                        sample(story, current["version"] if current else None, beat, "overlay")
+                elif current:
                     story, beat = current["story"], current["beat"]
+                    sample(story, current["version"], beat, "log")
                 elif not beat_failure:
                     try:
                         state = json.loads(await vn_command("vn-state", 3, wait_s=0))
@@ -756,6 +783,7 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                     details = state.get("state") or {}
                     if state.get("ok") and details.get("beatId"):
                         story, beat = details.get("storyId"), details["beatId"]
+                        sample(story, None, beat, "vn-state")
                     else:
                         story = beat = None
                         beat_failure = state.get("reason") or "no-beat-id"
@@ -800,7 +828,7 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                 return json.dumps(finish("timeout", ok=False))
             if steps >= max_steps:
                 return json.dumps(finish("max-steps", ok=False))
-            pressed = await overlay_forward(native)
+            pressed = {"reason": "director-busy"} if moving else await overlay_forward(native)
             if pressed.get("ok"):
                 steps += 1
                 await asyncio.sleep(0.25 if use_beats else 0.1)
@@ -1007,8 +1035,10 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
     async def osv_story(story: str | None = None, actor: str | None = None, steps: list[str] | None = None,
                         until_beat: str | None = None, max_steps: int = 40, timeout_s: float | None = None,
                         choices: list[int | str] | None = None, start_prompt: str | None = None,
-                        finish: bool = False) -> str:
+                        finish: bool = False, version: str | None = None, variant: str | None = None) -> str:
         """Start an OStim VN story or drive an active one. actor is an optional placed hex NPC ref.
+        version is the exact script ID to start. variant is a suffix, e.g. story=example variant=f starts
+        example-f. With story alone OStim VN can select a compatible version automatically.
         steps are explicit "next" or "choose <index>" operations. With choices, drive to the end
         (or until_beat) using the supplied zero-based indexes in order. An empty list drives until
         the first decision or the end. Without choices, until_beat repeats Next and stops at choices.
@@ -1022,6 +1052,15 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
         finish=true: when the drive reached the story's last line (ended, or the panel shows only Replay / Finish)
         it goes past it (Finish pick, else one more Next, then the clean-end checks) so the quest stage and flags
         really apply; reply `finished`, `endChoiceNote`, `cleanEnd`."""
+        if version is not None and variant is not None:
+            raise GameError("supply version or variant")
+        if variant is not None:
+            if not story or not re.fullmatch(r"-?[A-Za-z0-9_]+", variant):
+                raise GameError("variant needs a story and a suffix such as f or -f")
+            version = f"{story}-{variant.lstrip('-')}"
+        if version is not None and not COMMAND_ID.fullmatch(version):
+            raise GameError("version is an exact story script ID")
+        start_key = version if version is not None else story
         if choices is not None:
             if steps:
                 raise GameError("choices and explicit steps are separate modes")
@@ -1033,14 +1072,14 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
         if len(steps) > 200 or any(not story_driver.STEP.fullmatch(step) or
                                    step.startswith("choose ") and int(step.split()[1]) >= 2**31 for step in steps):
             raise GameError('steps takes up to 200 entries of "next" or "choose <index>"')
-        wait_for_start = story is None and (timeout_s is not None or start_prompt is not None)
+        wait_for_start = start_key is None and (timeout_s is not None or start_prompt is not None)
         if timeout_s is None:
             timeout_s = 60
         if not 1 <= max_steps <= 200 or not 0 < timeout_s <= 120:
             raise GameError("max_steps must be 1 to 200 and timeout_s in (0, 120]")
-        if actor is not None and story is None:
+        if actor is not None and start_key is None:
             raise GameError("actor requires story")
-        if start_prompt not in {None, "Here", "Follow me"} or (start_prompt and story is not None):
+        if start_prompt not in {None, "Here", "Follow me"} or (start_prompt and start_key is not None):
             raise GameError("start_prompt is Here or Follow me and applies to dialogue-triggered stories")
 
         async with story_actions:
@@ -1057,22 +1096,26 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                 if closed.get("menu"):
                     state["popups"].append(closed)
 
-            if story is not None:
+            if start_key is not None:
                 cursor = json.loads(await ostim_wait("mark"))["cursor"]
-                started = await call_osv("start", story, timeout_s=timeout_s, actor=actor, load_epoch=epoch)
+                started = await call_osv("start", start_key, timeout_s=timeout_s, actor=actor, load_epoch=epoch)
                 if not started.get("started"):
                     state.update(ok=False, start=started)
                     if started["ok"]:
-                        state["check"] = await call_osv("check", story, actor=actor, load_epoch=epoch)
+                        state["check"] = await call_osv("check", start_key, actor=actor, load_epoch=epoch)
                     return json.dumps(state)
-                scene = json.loads(await wait_scene("start", story=story, thread_id=started["value"],
+                # StartScript returns the new thread ID. The log may only name the resolved version,
+                # so correlate by that ID and the pre-command cursor.
+                scene = json.loads(await wait_scene("start", version=version, thread_id=started["value"],
                                                     since=cursor, timeout_s=timeout_s, _tick=tutorial))
                 state["waits"].append({"for": "story-overlay", "ms": scene.get("waitedMs")})
                 state.update(start=started, scene=scene["state"], ok=scene["ok"])
                 if not state["ok"]:
                     return json.dumps({**state, "reason": scene["reason"]})
-                state.update(story=story, version=scene["state"]["version"])
-                if until_beat and not steps:
+                state.update(story=story or scene["state"]["story"], version=scene["state"]["version"])
+                if scene["state"].get("beat"):
+                    state["beat"] = scene["state"]["beat"]
+                elif until_beat and not steps:
                     try:
                         scripts = await asyncio.to_thread(web_read, web_port(), "scripts")
                         state["beat"] = scripts.get(state["version"], {}).get("start")

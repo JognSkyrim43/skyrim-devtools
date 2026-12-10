@@ -42,6 +42,7 @@ namespace devtools
 
     RE::UI& RequireUI();
     bool MovieReady(RE::UI& ui, std::string_view menu);
+    std::string TopInteractionMenu(RE::UI& ui);
     bool Playable(RE::UI& ui);
     // Throws not-ready unless the world is playable and, when the caller passed loadEpoch, unchanged.
     void RequirePlayable(const Json& params);

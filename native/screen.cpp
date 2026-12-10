@@ -39,6 +39,7 @@ namespace
         int skipFrames;
         bool restoreUi;
         std::optional<std::array<double, 4>> crop;  // x, y, w, h as fractions of the frame
+        bool upscale;
     };
 
     // Cuts a sub-rectangle out of a frame; every readable format is four bytes a pixel.
@@ -47,7 +48,8 @@ namespace
         const auto px = [](double v, std::uint32_t size) {
             return static_cast<std::uint32_t>(std::clamp(v, 0.0, 1.0) * size + 0.5);
         };
-        const auto left = px(rect[0], frame.width), top = px(rect[1], frame.height);
+        const auto left = std::min(frame.width - 1, px(rect[0], frame.width));
+        const auto top = std::min(frame.height - 1, px(rect[1], frame.height));
         const auto right = std::max(left + 1, std::min(frame.width, px(rect[0] + rect[2], frame.width)));
         const auto bottom = std::max(top + 1, std::min(frame.height, px(rect[1] + rect[3], frame.height)));
         gfx::Frame out{ right - left, bottom - top, frame.format, {} };
@@ -88,7 +90,7 @@ namespace
             if (request.crop && frame.width > 0 && frame.height > 0 && frame.pixels.size() >= std::size_t{ frame.width } * frame.height * 4) {
                 frame = Crop(frame, *request.crop);
             }
-            auto image = gfx::Encode(frame, request.maxWidth, request.jpeg, request.quality);
+            auto image = gfx::Encode(frame, request.maxWidth, request.jpeg, request.quality, request.upscale);
             const double encodeMs = Ms(Clock::now() - encodeStart);
             Json result{ { "frame", number }, { "width", image.width }, { "height", image.height },
                 { "sourceWidth", frame.width }, { "sourceHeight", frame.height },
@@ -194,7 +196,7 @@ namespace devtools::screen
 DEVTOOLS_MODULE(Screen)
 {
     RegisterDeferred("Screen.capture", [](const Json& params, ReplyPtr reply) {
-        AllowOnly(params, { "maxWidth", "format", "quality", "includeUI", "path", "crop" });
+        AllowOnly(params, { "maxWidth", "format", "quality", "includeUI", "path", "crop", "upscale" });
         if (!perf::PresentHooked()) {
             throw RpcError(code::notReady, "The Present hook is not installed");
         }
@@ -213,6 +215,7 @@ DEVTOOLS_MODULE(Screen)
             throw RpcError(code::invalidParams, "quality is 1 to 100");
         }
         const bool includeUi = Optional<bool>(params, "includeUI", true);
+        const bool upscale = Optional<bool>(params, "upscale", false);
         std::filesystem::path path;
         if (params.contains("path") && !params["path"].is_null()) {
             path = TargetPath(Require<std::string>(params, "path"), jpeg);
@@ -251,7 +254,7 @@ DEVTOOLS_MODULE(Screen)
                 throw RpcError(code::busy, "Too many captures are waiting for a frame");
             }
             queue.push_back({ std::move(reply), Clock::now(), maxWidth, jpeg, quality, std::move(path),
-                restoreUi ? hiddenUiFrames : 0, restoreUi, crop });
+                restoreUi ? hiddenUiFrames : 0, restoreUi, crop, upscale });
             pending.store(true, std::memory_order_relaxed);
         }
     }, { .thread = Thread::Any, .timeout = 15s });

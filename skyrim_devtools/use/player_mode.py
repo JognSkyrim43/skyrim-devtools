@@ -82,7 +82,9 @@ class PlayerMode:
         blocked = (
             name not in PLAYER_TOOLS
             or (name == "game_start" and (args.get("setup") or args.get("playtest_mode")))
-            or (name in {"open_menu", "close_menu"} and str(args.get("name")).casefold() not in MENU_NAMES)
+            or (name == "open_menu" and str(args.get("name")).casefold() not in MENU_NAMES)
+            or (name == "close_menu" and args.get("name") is not None and
+                str(args["name"]).casefold() not in MENU_NAMES)
             or (name == "press_key" and str(args.get("key")).casefold() not in KEY_NAMES)
             or (name == "press_control" and str(args.get("name")).casefold().replace(" ", "") not in CONTROL_NAMES)
             or (name == "wait_for" and any(args.get(key) is not None for key in ("method", "path", "event_type")))

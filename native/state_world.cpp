@@ -2,6 +2,7 @@
 // COMMUNITY(alandtse/CommonLibSSE-NG@7c27a75da3eb0db080c1f1f63f6df1b7cd733c2a, GPL-3.0-or-later)
 // World queries: nearby references, the crosshair target, forms, globals and game time.
 #include "methods.h"
+#include "nav_common.h"
 #include "state_common.h"
 
 #include <algorithm>
@@ -21,6 +22,122 @@ namespace
     std::unordered_map<RE::FormID, RE::ActorHandle> heldActors;
     std::atomic<std::uint64_t> holdGeneration = 0;
     using ActorFlags = RE::Actor::BOOL_FLAGS;
+
+    struct ArmorItem
+    {
+        RE::FormID form;
+        std::optional<std::pair<RE::FormID, std::uint16_t>> unique;
+    };
+
+    struct OutfitHold
+    {
+        RE::ActorHandle actor;
+        std::vector<ArmorItem> original;
+        std::set<RE::FormID> keep;
+        double until;
+        bool active = true;
+    };
+    std::unordered_map<RE::FormID, OutfitHold> outfitHolds;
+
+    auto ArmorInventory(RE::Actor& actor)
+    {
+        return actor.GetInventory([](RE::TESBoundObject& object) { return object.Is(RE::FormType::Armor); });
+    }
+
+    auto UniqueArmor(RE::ExtraDataList* extra) -> decltype(ArmorItem::unique)
+    {
+        const auto id = extra ? extra->GetByType<RE::ExtraUniqueID>() : nullptr;
+        if (!id) return std::nullopt;
+        return std::pair{ id->baseID, id->uniqueID };
+    }
+
+    void StripArmor(RE::Actor& actor, const std::set<RE::FormID>& keep)
+    {
+        auto* equip = RE::ActorEquipManager::GetSingleton();
+        for (const auto& [object, item] : ArmorInventory(actor)) {
+            const auto id = object->GetFormID();
+            const auto& entry = item.second;
+            if (!entry || !entry->IsWorn() || keep.contains(id)) continue;
+            if (entry->extraLists) {
+                for (auto* extra : *entry->extraLists) {
+                    if (!extra || !extra->GetWorn()) continue;
+                    equip->UnequipObject(&actor, object, extra, 1, nullptr, false, true, false, true);
+                }
+            }
+        }
+    }
+
+    RE::ExtraDataList* FindArmorExtra(const RE::InventoryEntryData& entry, const ArmorItem& original)
+    {
+        if (original.unique && entry.extraLists) {
+            for (auto* candidate : *entry.extraLists) {
+                if (UniqueArmor(candidate) == original.unique) return candidate;
+            }
+        }
+        return nullptr;
+    }
+
+    Json RestoreArmor(RE::Actor& actor, const OutfitHold& hold)
+    {
+        auto missing = Json::array();
+        auto* equip = RE::ActorEquipManager::GetSingleton();
+        for (const auto& original : hold.original) {
+            const auto inventory = ArmorInventory(actor);
+            const auto object = RE::TESForm::LookupByID<RE::TESBoundObject>(original.form);
+            const auto row = inventory.find(object);
+            if (row == inventory.end() || row->second.first <= 0 || !row->second.second) {
+                missing.push_back(Hex(original.form));
+                continue;
+            }
+            const auto& entry = row->second.second;
+            auto* extra = FindArmorExtra(*entry, original);
+            if (original.unique && !extra) {
+                missing.push_back(Hex(original.form));
+            } else if (extra ? !extra->GetWorn() : !entry->IsWorn()) {
+                equip->EquipObject(&actor, object, extra, 1, nullptr, false, true, false, true);
+            }
+        }
+        const auto worn = ArmorInventory(actor);
+        auto failed = Json::array();
+        for (const auto& original : hold.original) {
+            const auto object = RE::TESForm::LookupByID<RE::TESBoundObject>(original.form);
+            const auto row = worn.find(object);
+            const auto* entry = row == worn.end() ? nullptr : row->second.second.get();
+            auto* extra = entry ? FindArmorExtra(*entry, original) : nullptr;
+            if (!entry || (original.unique ? !extra || !extra->GetWorn() : !entry->IsWorn())) {
+                failed.push_back(Hex(original.form));
+            }
+        }
+        return { { "restored", missing.empty() && failed.empty() }, { "missing", std::move(missing) },
+            { "notEquipped", std::move(failed) } };
+    }
+
+    void TickOutfits(nav::Tick& tick)
+    {
+        static double nextCheck = 0;
+        if (outfitHolds.empty() || tick.now < nextCheck) return;
+        nextCheck = tick.now + 0.25;
+        for (auto it = outfitHolds.begin(); it != outfitHolds.end();) {
+            auto& hold = it->second;
+            const auto actor = hold.actor.get();
+            if (!actor || actor->IsDeleted()) {
+                it = outfitHolds.erase(it);
+                continue;
+            }
+            if (hold.active && actor->Is3DLoaded() && !actor->IsDisabled()) {
+                if (tick.now >= hold.until || actor->IsDead()) {
+                    hold.active = false;
+                    if (RestoreArmor(*actor, hold)["restored"] == true) {
+                        it = outfitHolds.erase(it);
+                        continue;
+                    }
+                } else {
+                    StripArmor(*actor, hold.keep);
+                }
+            }
+            ++it;
+        }
+    }
 
     std::string Fold(std::string_view name)
     {
@@ -383,6 +500,64 @@ DEVTOOLS_MODULE(StateWorld)
             { "protected", protectedActor }, { "ok", kill ? dead : !essential && !protectedActor } };
     }, { .thread = Thread::Main });
 
+    nav::AddTicker(TickOutfits);
+    Register("Actor.testOutfit", [](const Json& params) {
+        AllowOnly(params, { "refID", "action", "holdS", "keep", "loadEpoch" });
+        RequirePlayable(params);
+        if (!input::Hooked()) throw RpcError(code::notReady, "The outfit hold needs the input poll hook");
+        const auto actor = RequireRef(params, "refID")->As<RE::Actor>();
+        if (!actor || actor->IsPlayerRef() || actor->IsDisabled() || actor->IsDeleted() || !actor->Is3DLoaded()) {
+            throw RpcError(code::invalidParams, "Need a loaded, enabled NPC reference");
+        }
+        const auto id = actor->GetFormID();
+        const auto action = Optional<std::string>(params, "action", "strip");
+        std::lock_guard lock(nav::Lock());
+        const auto saved = outfitHolds.find(id);
+        if (action == "restore") {
+            if (saved == outfitHolds.end()) return Json{ { "restored", true }, { "changed", false }, { "refID", Hex(id) } };
+            saved->second.active = false;
+            auto result = RestoreArmor(*actor, saved->second);
+            if (result["restored"] == true) outfitHolds.erase(saved);
+            result["changed"] = true;
+            result["refID"] = Hex(id);
+            return result;
+        }
+        if (action != "strip" || actor->IsDead()) {
+            throw RpcError(code::invalidParams, "Use strip on a living NPC, or restore");
+        }
+        const auto seconds = Optional<double>(params, "holdS", 120);
+        if (!(seconds >= 1 && seconds <= 900)) throw RpcError(code::invalidParams, "holdS is 1-900 seconds");
+        std::set<RE::FormID> keep;
+        if (params.contains("keep")) {
+            for (const auto& item : Require<std::vector<Json>>(params, "keep")) keep.insert(ParseFormId(item, "keep"));
+        } else if (saved != outfitHolds.end()) {
+            keep = saved->second.keep;
+        }
+        // Snapshot all originally worn armor, including any pieces excluded from stripping.
+        auto [it, inserted] = outfitHolds.try_emplace(id, OutfitHold{ actor->GetHandle(), {}, keep, nav::Now() + seconds });
+        if (inserted) {
+            for (const auto& [object, item] : ArmorInventory(*actor)) {
+                const auto& entry = item.second;
+                if (!entry || !entry->IsWorn() || !entry->extraLists) continue;
+                for (auto* extra : *entry->extraLists) {
+                    if (extra && extra->GetWorn()) it->second.original.push_back({ object->GetFormID(), UniqueArmor(extra) });
+                }
+            }
+        }
+        it->second.keep = std::move(keep);
+        it->second.until = nav::Now() + seconds;
+        it->second.active = true;
+        StripArmor(*actor, it->second.keep);
+        auto remaining = Json::array();
+        for (const auto& [object, item] : ArmorInventory(*actor)) {
+            if (item.second && item.second->IsWorn() && !it->second.keep.contains(object->GetFormID())) {
+                remaining.push_back(Hex(object->GetFormID()));
+            }
+        }
+        return Json{ { "refID", Hex(id) }, { "holdS", seconds }, { "holding", true },
+            { "stripped", remaining.empty() }, { "remaining", std::move(remaining) } };
+    }, { .thread = Thread::Main });
+
     OnSkseMessage([](SKSE::MessagingInterface::Message& message) {
         if (message.type == SKSE::MessagingInterface::kDataLoaded) {
             if (const auto source = SKSE::GetModCallbackEventSource()) {
@@ -392,6 +567,8 @@ DEVTOOLS_MODULE(StateWorld)
         } else if (message.type == SKSE::MessagingInterface::kPreLoadGame ||
                    message.type == SKSE::MessagingInterface::kNewGame) {
             ReleaseHolds();
+            std::lock_guard lock(nav::Lock());
+            outfitHolds.clear();
         }
     });
 

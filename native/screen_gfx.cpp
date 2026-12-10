@@ -115,7 +115,7 @@ namespace devtools::gfx
         return frame;
     }
 
-    Encoded Encode(const Frame& frame, std::uint32_t maxWidth, bool jpeg, int quality)
+    Encoded Encode(const Frame& frame, std::uint32_t maxWidth, bool jpeg, int quality, bool upscale)
     {
         if (!frame.width || !frame.height || frame.pixels.size() < std::size_t{ frame.width } * frame.height * 4) {
             throw std::runtime_error("Empty frame");
@@ -123,6 +123,11 @@ namespace devtools::gfx
         const std::uint32_t outWidth = std::min(frame.width, std::max<std::uint32_t>(maxWidth, 1));
         const std::uint32_t outHeight = std::max<std::uint32_t>(
             1, static_cast<std::uint32_t>(std::uint64_t{ frame.height } * outWidth / frame.width));
+        const auto width = upscale ? maxWidth : outWidth;
+        const auto height = std::max(std::uint64_t{ 1 }, std::uint64_t{ outHeight } * width / outWidth);
+        if (upscale && (height > 16384 || width * height > 16777216)) {
+            throw std::runtime_error("Upscaled frame is too large; lower maxWidth or use a wider crop");
+        }
 
         // Area average: every output pixel is the mean of the source block it covers.
         const std::size_t stride = (std::size_t{ outWidth } * 3 + 3) & ~std::size_t{ 3 };
@@ -191,19 +196,28 @@ namespace devtools::gfx
             options->Write(1, &name, &value);
         }
         Check(target->Initialize(options.Get()), "Frame Initialize");
-        Check(target->SetSize(outWidth, outHeight), "SetSize");
+        Check(target->SetSize(width, static_cast<UINT>(height)), "SetSize");
         WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
         Check(target->SetPixelFormat(&format), "SetPixelFormat");
-        Check(target->WritePixels(outHeight, static_cast<UINT>(stride), static_cast<UINT>(rgb.size()), rgb.data()),
-            "WritePixels");
+        if (width > outWidth) {
+            ComPtr<IWICBitmap> source;
+            Check(factory->CreateBitmapFromMemory(outWidth, outHeight, GUID_WICPixelFormat24bppBGR,
+                static_cast<UINT>(stride), static_cast<UINT>(rgb.size()), rgb.data(), source.GetAddressOf()), "CreateBitmapFromMemory");
+            ComPtr<IWICBitmapScaler> scaler;
+            Check(factory->CreateBitmapScaler(scaler.GetAddressOf()), "CreateBitmapScaler");
+            Check(scaler->Initialize(source.Get(), width, static_cast<UINT>(height), WICBitmapInterpolationModeCubic), "Scale crop");
+            Check(target->WriteSource(scaler.Get(), nullptr), "WriteSource");
+        } else {
+            Check(target->WritePixels(outHeight, static_cast<UINT>(stride), static_cast<UINT>(rgb.size()), rgb.data()), "WritePixels");
+        }
         Check(target->Commit(), "Frame Commit");
         Check(encoder->Commit(), "Encoder Commit");
 
         STATSTG stat{};
         Check(stream->Stat(&stat, STATFLAG_NONAME), "Stream Stat");
         Encoded result;
-        result.width = outWidth;
-        result.height = outHeight;
+        result.width = width;
+        result.height = static_cast<UINT>(height);
         result.meanLuma = static_cast<float>(lumaSum / pixelCount);
         result.dominantShare = static_cast<float>(*std::ranges::max_element(bins) / pixelCount);
         result.bytes.resize(static_cast<std::size_t>(stat.cbSize.QuadPart));

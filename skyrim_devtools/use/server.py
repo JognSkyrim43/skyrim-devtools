@@ -736,13 +736,19 @@ def build_server(manager, recorder=None, board=None):
         return dumps(await manager.call("UI.openMenu", name=name, wait=True))
 
     @mcp.tool()
-    async def close_menu(name: str) -> str:
-        """Close a Skyrim menu by exact name and wait until it is closed. To stop an OStim or OStim VN scene,
-        call ostim_end_thread."""
+    async def close_menu(name: str | None = None) -> str:
+        """Close a Skyrim menu by exact name, or the top interactive menu when omitted. Wait for it to
+        close. To stop an OStim or OStim VN scene, call ostim_end_thread."""
+        top = name is None
+        if top:
+            name = (await native("UI.topMenu")).get("menu")
+            if name is None:
+                return dumps({"menu": None, "open": False, "changed": False})
+            player.check("close_menu", {"name": name})
         if saves.is_ostim_scene_menu(name) or (
                 name.casefold() == "magelightfocus" and await saves.running_story(manager)):
             raise GameError("Use ostim_end_thread to end an OStim or OStim VN scene before closing its menu.")
-        return dumps(await manager.call("UI.closeMenu", name=name, wait=True))
+        return dumps(await manager.call("UI.closeMenu", name=name, wait=True, **({"topOnly": True} if top else {})))
 
     @mcp.tool()
     async def console(command: str, target: str = "selected", verbose: bool = False, summary: bool = False) -> str:
@@ -1004,6 +1010,35 @@ def build_server(manager, recorder=None, board=None):
             if remaining <= 0:
                 return {**move, "arrived": False, "ready": False, "reason": "destination-not-reached", "actor": state}
             await asyncio.sleep(min(0.15, remaining))
+
+    @mcp.tool()
+    async def place(form_id: str | None = None, editor_id: str | None = None, anchor_ref_id: str | None = None,
+                    forward: float = 96, right: float = 0, up: float = 0, heading: float = 0,
+                    snap: bool = True, probe_up: float = 128, probe_down: float = 512, clearance: float = 2) -> str:
+        """Place one object from a loaded base form (hex form_id or editor_id). Offsets are game units
+        from the player or anchor_ref_id, in the actor's facing direction, to their right, and upward.
+        Heading is degrees clockwise relative to the actor. With snap=true, cast down from probe_up
+        above the offset point to probe_down below it and set the object's lower bound clearance units
+        above the first surface.
+        Lower probe_up to target the floor below a tabletop. Return the new refID and actual position."""
+        if (form_id is None) == (editor_id is None):
+            raise GameError("supply exactly one of form_id or editor_id")
+        epoch = (await native("Events.snapshot")).get("loadEpoch")
+        return dumps(await native("World.place", formID=form_id, editorID=editor_id, anchorID=anchor_ref_id,
+                                  forward=forward, right=right, up=up, headingDeg=heading, snap=snap,
+                                  probeUp=probe_up, probeDown=probe_down, clearance=clearance,
+                                  loadEpoch=epoch, retry_on_disconnect=False))
+
+    @mcp.tool()
+    async def actor_test_outfit(ref_id: str, action: str = "strip", hold_s: float = 120,
+                                keep: list[str] | None = None) -> str:
+        """Temporarily remove worn armor/clothing from a loaded NPC and keep it off for hold_s (1–900).
+        keep lists optional hex base form IDs for props or clothing allowed during the hold.
+        Use action=restore to stop early and re-equip the saved outfit. The hold never removes inventory
+        items or edits an outfit record. Use a test save and avoid saving with the outfit stripped."""
+        epoch = (await native("Events.snapshot")).get("loadEpoch")
+        return dumps(await native("Actor.testOutfit", refID=ref_id, action=action, holdS=hold_s, keep=keep,
+                                  loadEpoch=epoch, retry_on_disconnect=False))
 
     @mcp.tool()
     async def actor_relocate(ref_id: str, destination_ref_id: str = "00000014", timeout_s: float = 5,
@@ -1493,7 +1528,7 @@ def build_server(manager, recorder=None, board=None):
         """Add menuLeftOpen + a warning to `out` when a dialogue menu is still open (it blocks booked story starts)."""
         with contextlib.suppress(GameError, TimeoutError):
             state = await native("Dialogue.state")
-            if state.get("open") or state.get("phase") in ("topics", "submenu"):
+            if state.get("open"):
                 out["menuLeftOpen"] = True
                 out["warning"] = ("the dialogue menu is still open: a booked [VN] start waits until it closes "
                                   "(minutes of nothing). Call dialogue_close, or pass close=true.")
@@ -1932,7 +1967,7 @@ def build_server(manager, recorder=None, board=None):
                                              if event["type"] == "menuOpenClose"), None)
         return dumps(result)
 
-    async def take_screenshot(max_width, format, quality, include_ui, overlay_text, window, crop=None):
+    async def take_screenshot(max_width, format, quality, include_ui, overlay_text, window, crop=None, upscale=False):
         overlay = await perception.vn_overlay_text(manager) if (overlay_text or window is None) else None
         panel_open = bool(overlay and overlay.get("open"))
         use_window = panel_open if window is None else window
@@ -1941,6 +1976,8 @@ def build_server(manager, recorder=None, board=None):
             from .spellcast import ensure_foreground
             fg = await ensure_foreground(manager, focus=True)
             options = {"crop": crop} if crop is not None else {}
+            if upscale:
+                options["upscale"] = True
             data, why = await winshot.capture_window(max_width or 1024, **options) if (fg["foreground"] or fg["headless"]) else (None, "window-not-foreground")
             if data:
                 meta = {"source": "window", "format": "png"}
@@ -1953,7 +1990,8 @@ def build_server(manager, recorder=None, board=None):
                 board.observe_screenshot(meta)
                 return [Image(data=data, format="png"), dumps(meta)]
             fallback = why
-        result = await native("Screen.capture", maxWidth=max_width, format=format, quality=quality, includeUI=include_ui, crop=crop)
+        result = await native("Screen.capture", maxWidth=max_width, format=format, quality=quality, includeUI=include_ui,
+                              crop=crop, upscale=True if upscale else None)
         parts = image_parts(result)
         if parts is None:
             return [dumps(result)]
@@ -1970,7 +2008,8 @@ def build_server(manager, recorder=None, board=None):
     @mcp.tool()
     async def screenshot(max_width: int | None = None, format: str | None = None, quality: int | None = None,
                          include_ui: bool | None = None, overlay_text: bool = True,
-                         window: bool | None = None, crop: dict[str, float] | None = None, zoom: float = 1) -> list:
+                         window: bool | None = None, crop: dict[str, float] | None = None, zoom: float = 1,
+                         upscale: bool = False) -> list:
         """Capture the game's rendered frame as an image (Screen.capture); works headless. max_width
         (default 1024, never upscales), format png or jpeg, quality 1-100 for jpeg, include_ui false hides
         menus and the HUD for the shot. The plugin's frame does not contain web overlays (OStim VN's dialogue
@@ -1979,7 +2018,10 @@ def build_server(manager, recorder=None, board=None):
         that needs the window visible and in front (it is focused first; a minimised or hidden window falls back
         to the plugin frame with a note). With overlay_text=true the reply also carries `vnOverlay`: the
         panel's speaker, line and choices as text. crop={x,y,w,h} selects fractions of the frame from the
-        top left. zoom (1-30) crops in around the center of that area or of the full frame."""
+        top left. zoom (1-30) crops in around the center of that area or of the full frame.
+        upscale=true scales the resulting image to max_width (default 1024), even for a small crop."""
+        if max_width is not None and not 16 <= max_width <= 16384:
+            raise GameError("max_width is 16 to 16384")
         if not 1 <= zoom <= 30:
             raise GameError("screenshot zoom must be 1 to 30")
         if crop is not None or zoom > 1:
@@ -1989,7 +2031,7 @@ def build_server(manager, recorder=None, board=None):
             if not (0 <= x < 1 and 0 <= y < 1 and 0 < w <= 1 - x and 0 < h <= 1 - y):
                 raise GameError("crop must be a nonempty rectangle inside the frame (fractions 0-1)")
             crop = {"x": x + (w - w / zoom) / 2, "y": y + (h - h / zoom) / 2, "w": w / zoom, "h": h / zoom}
-        return await take_screenshot(max_width, format, quality, include_ui, overlay_text, window, crop)
+        return await take_screenshot(max_width, format, quality, include_ui, overlay_text, window, crop, upscale)
 
     @mcp.tool()
     async def vn_screenshot(max_width: int | None = None) -> list:
@@ -2160,25 +2202,63 @@ def build_server(manager, recorder=None, board=None):
     camera_lock = asyncio.Lock()
     cinematic_restore = None
 
+    async def wait_cinematic(epoch, expected):
+        for _ in range(10):
+            active = await native("Camera.cinematic", action="active", loadEpoch=epoch)
+            if active.get("value") is expected:
+                return True
+            await asyncio.sleep(0.1)
+        return False
+
+    async def resume_cinematic(epoch, watched):
+        active = await native("Camera.cinematic", action="active", loadEpoch=epoch)
+        if not active.get("available"):
+            return {"cinematicResumed": False}
+        watching = type(watched) is int and watched >= 0
+        resumed = active.get("value") is True
+        if not resumed:
+            await native("Camera.cinematic", action="toggleWatch" if watching else "resume",
+                         loadEpoch=epoch, retry_on_disconnect=False)
+            resumed = await wait_cinematic(epoch, True)
+        if resumed and watching:
+            current = await native("Camera.cinematic", action="watched", loadEpoch=epoch)
+            return {"cinematicResumed": current.get("value") == watched, "watchedThread": current.get("value")}
+        return {"cinematicResumed": resumed}
+
     @mcp.tool()
     async def camera_orbit(ref_id: str, node: str = "pelvis", distance: float = 120, yaw: float = 0,
-                           pitch: float = 10, fov: float | None = None) -> str:
+                           pitch: float = 10, fov: float | None = None, follow: bool = True) -> str:
         """Follow a loaded actor node with a level free camera, including during an OStim VN scene.
         Yaw 0 is in front of the actor, 90 is to the actor's right. Positive pitch looks down.
-        Set distance in game units. Call camera_restore to return control to the prior camera."""
+        Set distance in game units. Omit fov to keep the current lens. follow=false keeps the same
+        framing during equip/unequip comparisons. Call camera_restore to return camera control."""
         nonlocal cinematic_restore
         async with camera_lock:
             epoch = (await native("Events.snapshot")).get("loadEpoch")
             session = manager.session_id
             current = await native("Camera.state")
-            if not current.get("orbit"):
+            if cinematic_restore and cinematic_restore[:2] != (session, epoch):
                 cinematic_restore = None
+            if not current.get("orbit"):
                 active = await native("Camera.cinematic", action="active", loadEpoch=epoch)
                 if active.get("value"):
                     watched = await native("Camera.cinematic", action="watched", loadEpoch=epoch)
                     cinematic_restore = (session, epoch, watched.get("value"))
-            return dumps(await native("Camera.orbit", refID=ref_id, node=node, distance=distance, yawDeg=yaw,
-                                      pitchDeg=pitch, fov=fov, loadEpoch=epoch, retry_on_disconnect=False))
+                    await native("Camera.cinematic", action="stop", loadEpoch=epoch, retry_on_disconnect=False)
+                    if not await wait_cinematic(epoch, False):
+                        raise GameError("Cinematic OStim Camera did not release control for the orbit")
+            try:
+                result = await native("Camera.orbit", refID=ref_id, node=node, distance=distance, yawDeg=yaw,
+                                      pitchDeg=pitch, fov=fov, follow=False if not follow else None,
+                                      loadEpoch=epoch, retry_on_disconnect=False)
+            except (GameError, TimeoutError):
+                if cinematic_restore and cinematic_restore[:2] == (manager.session_id, epoch):
+                    with contextlib.suppress(GameError, TimeoutError):
+                        if not (await native("Camera.state")).get("orbit") and (
+                                await resume_cinematic(epoch, cinematic_restore[2]))["cinematicResumed"]:
+                            cinematic_restore = None
+                raise
+            return dumps(result)
 
     @mcp.tool()
     async def camera_restore() -> str:
@@ -2189,23 +2269,12 @@ def build_server(manager, recorder=None, board=None):
             epoch = (await native("Events.snapshot")).get("loadEpoch")
             result = await native("Camera.restore", loadEpoch=epoch, retry_on_disconnect=False)
             restore = cinematic_restore
-            cinematic_restore = None
-            if result.get("restored") and restore and restore[:2] == (manager.session_id, epoch):
-                watched = restore[2]
-                action = "toggleWatch" if type(watched) is int and watched >= 0 else "resume"
-                active = await native("Camera.cinematic", action="active", loadEpoch=epoch)
-                if not active.get("value"):
-                    await native("Camera.cinematic", action=action, loadEpoch=epoch, retry_on_disconnect=False)
-                    for _ in range(10):
-                        await asyncio.sleep(0.1)
-                        active = await native("Camera.cinematic", action="active", loadEpoch=epoch)
-                        if active.get("value"):
-                            break
-                result["cinematicResumed"] = active.get("value") is True
-                if result["cinematicResumed"] and action == "toggleWatch":
-                    current = await native("Camera.cinematic", action="watched", loadEpoch=epoch)
-                    result["cinematicResumed"] = current.get("value") == watched
-                    result["watchedThread"] = current.get("value")
+            if restore and restore[:2] != (manager.session_id, epoch):
+                cinematic_restore = restore = None
+            if result.get("restored") and restore:
+                result.update(await resume_cinematic(epoch, restore[2]))
+                if result["cinematicResumed"]:
+                    cinematic_restore = None
             return dumps(result)
 
     @mcp.tool()

@@ -9,7 +9,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <format>
+#include <numbers>
 
 namespace
 {
@@ -79,4 +81,80 @@ DEVTOOLS_MODULE(World)
         return Json{ { "cell", cell }, { "destination", std::move(details) }, { "lines", lines }, { "combatCleared", stopped } };
     // coc runs synchronously and a cell load on a heavy modlist takes over 30 s; answering earlier reports a failure for a load that succeeds
     }, { .thread = Thread::Main, .timeout = 180s });
+
+    Register("World.place", [](const Json& params) {
+        using namespace view;
+        AllowOnly(params, { "formID", "editorID", "anchorID", "forward", "right", "up", "headingDeg",
+            "snap", "probeUp", "probeDown", "clearance", "loadEpoch" });
+        RequirePlayable(params);
+        const auto base = RequireForm(params)->As<RE::TESBoundObject>();
+        if (!base || base->Is(RE::FormType::NPC)) {
+            throw RpcError(code::invalidParams, "Need a placeable object base form");
+        }
+        auto& player = RequirePlayer();
+        const auto anchor = params.contains("anchorID") ? RequireRef(params, "anchorID")->As<RE::Actor>() : &player;
+        if (!anchor || !anchor->Is3DLoaded() || !anchor->GetParentCell() ||
+            (anchor->GetParentCell() != player.GetParentCell() &&
+                (!anchor->GetWorldspace() || anchor->GetWorldspace() != player.GetWorldspace()))) {
+            throw RpcError(code::invalidParams, "Need a loaded actor in the player's cell or worldspace");
+        }
+        const auto forward = Optional<float>(params, "forward", 96.0F);
+        const auto right = Optional<float>(params, "right", 0.0F);
+        const auto up = Optional<float>(params, "up", 0.0F);
+        const auto heading = Optional<float>(params, "headingDeg", 0.0F);
+        const auto probeUp = Optional<float>(params, "probeUp", 128.0F);
+        const auto probeDown = Optional<float>(params, "probeDown", 512.0F);
+        const auto clearance = Optional<float>(params, "clearance", 2.0F);
+        if (!(std::abs(forward) <= 2048 && std::abs(right) <= 2048 && std::abs(up) <= 2048 &&
+              std::isfinite(heading) && probeUp >= 0 && probeUp <= 2048 && probeDown > 0 && probeDown <= 2048 &&
+              clearance >= 0 && clearance <= 128)) {
+            throw RpcError(code::invalidParams, "Offsets must be within ±2048, heading finite, probe spans within 2048 and clearance 0-128");
+        }
+        const auto bearing = anchor->GetAngleZ();
+        const auto sinYaw = std::sin(bearing), cosYaw = std::cos(bearing);
+        auto position = anchor->GetPosition() + RE::NiPoint3{
+            forward * sinYaw + right * cosYaw, forward * cosYaw - right * sinYaw, up };
+        const auto space = anchor->GetWorldspace();
+        const auto cell = space ? RE::TES::GetSingleton()->GetCell(position) : anchor->GetParentCell();
+        if (!cell || !cell->IsAttached()) {
+            throw RpcError(code::notReady, "The target cell is not loaded");
+        }
+        Json surface = nullptr;
+        if (Optional<bool>(params, "snap", true)) {
+            const auto world = cell->GetbhkWorld();
+            if (!world) throw RpcError(code::notReady, "No collision world for surface snapping");
+            const auto from = position + RE::NiPoint3{ 0, 0, probeUp };
+            const auto to = position - RE::NiPoint3{ 0, 0, probeDown };
+            const auto scale = RE::bhkWorld::GetWorldScale();
+            RE::bhkPickData pick;
+            pick.rayInput.from = RE::hkVector4(from * scale);
+            pick.rayInput.to = RE::hkVector4(to * scale);
+            pick.rayInput.filterInfo.SetCollisionLayer(RE::COL_LAYER::kLOS);
+            {
+                const RE::BSReadLockGuard guard{ world->worldLock };
+                world->PickObject(pick);
+            }
+            const auto& hit = pick.rayOutput;
+            if (!hit.HasHit() || !hit.rootCollidable || hit.normal.quad.m128_f32[2] < 0.25F) {
+                throw RpcError(code::notFound, "No upward-facing surface in the downward probe");
+            }
+            using Layer = RE::COL_LAYER;
+            const auto layer = hit.rootCollidable->GetCollisionLayer();
+            if (layer == Layer::kBiped || layer == Layer::kCharController || layer == Layer::kDeadBip || layer == Layer::kBipedNoCC) {
+                throw RpcError(code::notFound, "An actor is in the downward probe; shift the placement offset");
+            }
+            position.z = from.z - (probeUp + probeDown) * hit.hitFraction;
+            surface = Vec3(position);
+            position.z += clearance - static_cast<float>(base->boundData.boundMin.z);
+        }
+        constexpr auto pi = std::numbers::pi_v<float>;
+        const auto yaw = std::remainder(bearing + std::remainder(heading, 360.0F) * pi / 180.0F, 2.0F * pi);
+        const auto data = RE::TESDataHandler::GetSingleton();
+        const auto ref = data->CreateReferenceAtLocation(base, position, { 0, 0, yaw }, cell, space,
+            nullptr, nullptr, {}, false, true).get();
+        if (!ref) throw RpcError(code::internal, "The engine did not create a placed reference");
+        return Json{ { "refID", Hex(ref->GetFormID()) }, { "formID", Hex(base->GetFormID()) },
+            { "anchorID", Hex(anchor->GetFormID()) }, { "pos", Vec3(ref->GetPosition()) }, { "surface", surface },
+            { "headingDeg", Round(ref->GetAngleZ() * 180.0F / pi) } };
+    }, { .thread = Thread::Main });
 }

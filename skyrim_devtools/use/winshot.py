@@ -11,7 +11,8 @@ import sys
 import tempfile
 
 SCRIPT = r"""
-param([string]$Out, [int]$MaxWidth = 0, [string]$Crop = '')
+param([string]$Out, [int]$MaxWidth = 0, [string]$Crop = '', [switch]$Upscale)
+$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 Add-Type @"
 using System; using System.Runtime.InteropServices;
@@ -39,8 +40,17 @@ if ($Crop) {
 $bmp = New-Object System.Drawing.Bitmap $r.R, $r.B
 $g = [System.Drawing.Graphics]::FromImage($bmp)
 $g.CopyFromScreen($pt.X, $pt.Y, 0, 0, $bmp.Size)
-if ($MaxWidth -gt 0 -and $r.R -gt $MaxWidth) { $small = New-Object System.Drawing.Bitmap $bmp, $MaxWidth, ([int]($r.B * $MaxWidth / $r.R)); $bmp.Dispose(); $bmp = $small }
-$bmp.Save($Out, [System.Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose()
+$g.Dispose()
+if ($MaxWidth -gt 0 -and ($r.R -gt $MaxWidth -or ($Upscale -and $r.R -lt $MaxWidth))) {
+  $outHeight = [Math]::Max(1, [Math]::Floor($r.B * $MaxWidth / $r.R))
+  if ($Upscale -and ($outHeight -gt 16384 -or $MaxWidth * $outHeight -gt 16777216)) {
+    $bmp.Dispose(); 'output-too-large'; exit 1
+  }
+  $scaled = New-Object System.Drawing.Bitmap $bmp, $MaxWidth, ([int]$outHeight)
+  $bmp.Dispose()
+  $bmp = $scaled
+}
+$bmp.Save($Out, [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
 'ok'
 """
 
@@ -49,8 +59,8 @@ def available():
     return sys.platform == "win32"
 
 
-async def capture_window(max_width=1024, timeout=20, *, crop=None):
-    """(png bytes, None) of the game window's client area, scaled down to max_width (never up); (None, reason) on failure."""
+async def capture_window(max_width=1024, timeout=20, *, crop=None, upscale=False):
+    """Return (PNG bytes, None) of the scaled game window, or (None, reason) on failure."""
     if not available():
         return None, "window-capture-needs-windows"
     handle, out = tempfile.mkstemp(suffix=".png", prefix="skyrim-win-")
@@ -60,6 +70,8 @@ async def capture_window(max_width=1024, timeout=20, *, crop=None):
         script.write(SCRIPT)
         script.close()
         crop_args = ["-Crop", ",".join(str(crop[k]) for k in ("x", "y", "w", "h"))] if crop is not None else []
+        if upscale:
+            crop_args.append("-Upscale")
         proc = await asyncio.create_subprocess_exec(
             "powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script.name, "-Out", out, "-MaxWidth", str(int(max_width or 0)),
             *crop_args,

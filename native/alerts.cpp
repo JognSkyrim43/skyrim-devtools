@@ -166,7 +166,7 @@ namespace
         bool playable = false;
         std::uint64_t epoch = 0;
         bool paused = false;
-        std::vector<std::string> menus;
+        std::string menu;
         float x = 0, y = 0, z = 0;
         float health = 0, healthMax = 0;
         bool inCombat = false, dead = false, swimming = false;
@@ -187,9 +187,6 @@ namespace
         std::string targetDead;
         std::string targetUnreachable;
     };
-
-    const std::set<std::string> ambientMenus{ "HUD Menu", "Cursor Menu", "Fader Menu", "Overlay Interaction Menu",
-        "Overlay Menu", "Mist Menu", "Top Menu", "Loading Menu", "Lock Picking Menu Backdrop" };
 
     std::mutex sampleMutex;
     std::condition_variable sampleCv;
@@ -322,17 +319,7 @@ namespace
             s.playable = Playable(*ui);
             s.epoch = state::epoch.load();
             s.paused = ui->GameIsPaused();
-            for (const auto& entry : ui->menuStack) {
-                if (!entry) {
-                    continue;
-                }
-                for (const auto& item : ui->menuMap) {
-                    if (item.second.menu.get() == entry.get()) {
-                        s.menus.emplace_back(item.first.c_str());
-                        break;
-                    }
-                }
-            }
+            if (s.playable) s.menu = TopInteractionMenu(*ui);
         }
         if (s.valid && s.playable) {
             const auto pos = player->GetPosition();
@@ -492,6 +479,7 @@ namespace
         if (!s.valid || !s.playable) {
             d.wasPlayable = false;
             d.menuSince = 0;
+            Clear("menuLeftOpen", "world unavailable");
             d.lowFpsSince = 0;
             d.unfocusedSince = 0;
             return;
@@ -602,12 +590,7 @@ namespace
             std::format("pitch {} deg for {} s", Fixed(s.pitchDeg), Fixed(now - d.blindSince)));
 
         // menuLeftOpen: a menu stays up while no input was sent
-        std::string menuKey;
-        for (const auto& menu : s.menus) {
-            if (!ambientMenus.contains(menu)) {
-                menuKey += menu + "|";
-            }
-        }
+        const auto& menuKey = s.menu;
         const double lastInput = input::LastRequestAt();
         if (menuKey.empty() || menuKey != d.menuKey || lastInput > d.menuSince) {
             d.menuSince = menuKey.empty() ? 0 : std::max(now, lastInput);

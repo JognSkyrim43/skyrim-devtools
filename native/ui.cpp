@@ -76,7 +76,7 @@ namespace
 
     void SetMenu(const Json& params, const ReplyPtr& reply, bool opening)
     {
-        AllowOnly(params, { "name", "wait", "anyState", "loadEpoch", "force" });
+        AllowOnly(params, { "name", "wait", "anyState", "loadEpoch", "force", "topOnly" });
         auto& ui = RequireUI();
         const auto name = Require<std::string>(params, "name");
         if (!Registered(ui, name)) {
@@ -90,6 +90,10 @@ namespace
         // Most menus assume a loaded world; anyState is for menus that are valid at the main menu.
         if (!Optional(params, "anyState", false)) {
             RequirePlayable(params);
+        }
+        if (!opening && Optional(params, "topOnly", false) && TopInteractionMenu(ui) != name) {
+            reply->Ok({ { "menu", name }, { "changed", false }, { "reason", "top-menu-changed" } });
+            return;
         }
         const bool wait = Optional(params, "wait", false);
         if (ui.IsMenuOpen(name) == opening) {
@@ -124,6 +128,12 @@ namespace
 
 DEVTOOLS_MODULE(UI)
 {
+    Register("UI.topMenu", [](const Json& params) {
+        AllowOnly(params, {});
+        const auto name = TopInteractionMenu(RequireUI());
+        return Json{ { "menu", name.empty() ? Json(nullptr) : Json(name) } };
+    }, { .thread = Thread::UI });
+
     events::Declare("menuOpenClose", "A menu opened or closed: {menu, opening}");
     SetCapability("menus", true);
     OnSkseMessage([](SKSE::MessagingInterface::Message& message) {

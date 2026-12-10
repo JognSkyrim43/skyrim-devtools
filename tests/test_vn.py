@@ -92,6 +92,32 @@ class VnAdvance(Base):
 
 
 class ReplayIsTheEnd(VnAdvance):
+    async def test_end_samples_automatic_beats_between_panel_reads(self):
+        with TemporaryDirectory() as folder:
+            log = Path(folder) / "OStimVN.log"
+            self.harness.manager.config["ostimLog"] = str(log)
+            log.write_text(
+                "scene start (thread 0, Stand) - script story-f\n"
+                "show (scene start)\n"
+                "ModEvent OSV_Beat (story-f:intro, 0)\n",
+                encoding="utf-8")
+            self.script([read("Intro"), {**read(""), "busy": True}, read("Fin.", choices=["Replay"])])
+            send = self.socket.send
+
+            async def respond(raw):
+                request = json.loads(raw)
+                if request["method"] == "VN.overlay" and request["params"]["action"] == "forward":
+                    with log.open("a", encoding="utf-8") as handle:
+                        handle.write("ModEvent OSV_Beat (story-f:automatic, 0)\n"
+                                     "ModEvent OSV_Beat (story-f:last, 0)\n")
+                await send(raw)
+
+            self.socket.send = respond
+            reply = await self.tool("vn_advance", until="end", read=False)
+        self.assertEqual(reply["stopped"], "end")
+        self.assertEqual([row["beat"] for row in reply["beatSamples"]], ["intro", "automatic", "last"])
+        self.assertEqual(reply["steps"], 1)
+
 
     async def test_a_lone_replay_choice_stops_with_the_panel_open(self):
         self.script([read("Fin.", choices=["Replay"])])

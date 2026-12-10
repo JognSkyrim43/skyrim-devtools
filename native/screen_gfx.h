@@ -34,7 +34,7 @@ namespace devtools::gfx
 
     // Box-filters the frame down to at most maxWidth and encodes it as PNG or JPEG. Safe on any
     // thread.
-    [[nodiscard]] Encoded Encode(const Frame& frame, std::uint32_t maxWidth, bool jpeg, int quality);
+    [[nodiscard]] Encoded Encode(const Frame& frame, std::uint32_t maxWidth, bool jpeg, int quality, bool upscale);
 
     [[nodiscard]] std::string Base64(const std::vector<std::uint8_t>& bytes);
 }

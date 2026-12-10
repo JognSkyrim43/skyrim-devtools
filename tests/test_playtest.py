@@ -1,5 +1,7 @@
 import asyncio
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import time
 import unittest
 from types import SimpleNamespace
@@ -101,6 +103,75 @@ class PlaytestTools(unittest.IsolatedAsyncioTestCase):
 
     def methods(self, *names):
         self.harness.manager.methods.update({name: {} for name in names})
+
+    async def test_story_start_correlates_a_resolved_version_by_thread_and_cursor(self):
+        self.methods("Console.selection")
+        with TemporaryDirectory() as folder:
+            log = Path(folder) / "OStimVN.log"
+            self.harness.manager.config["ostimLog"] = str(log)
+            log.write_text("scene start (thread 0, Stand) - script earlier\nshow (scene start)\n", encoding="utf-8")
+            commands = []
+            send = self.socket.send
+
+            async def respond(raw):
+                request = json.loads(raw)
+                command = request.get("params", {}).get("command", "")
+                if command.startswith("OSVCall start "):
+                    commands.append(command)
+                    key = command.split()[-1]
+                    self.socket.results["Console.execute"] = {"lines": [f"OSVCall: StartScriptNearby({key}) = 0"]}
+                    with log.open("a", encoding="utf-8") as handle:
+                        handle.write(
+                            "scene start (thread 0): metadata [osv:script=example-f,osv:run=new]\n"
+                            "scene start (thread 0, Stand) - script example-f\n"
+                            "ModEvent OSV_Beat (example-f:intro, 0)\n")
+                await send(raw)
+
+            self.socket.send = respond
+            for kwargs in ({}, {"version": "example-f"}, {"variant": "f"}):
+                result = json.loads(await self.harness.text("osv_story", story="example", timeout_s=0.1, **kwargs))
+                self.assertTrue(result["ok"], result)
+                self.assertEqual((result["story"], result["version"], result["beat"]), ("example", "example-f", "intro"))
+            self.assertEqual(commands, ["OSVCall start example", "OSVCall start example-f", "OSVCall start example-f"])
+
+    async def test_camera_releases_cinematic_before_orbit_and_resumes_after_external_exit(self):
+        self.methods("Camera.state", "Camera.cinematic", "Camera.orbit", "Camera.restore")
+        self.socket.results["Camera.state"] = {"orbit": False}
+        self.socket.results["Camera.cinematic"] = [
+            {"available": True, "value": True},   # active before the orbit
+            {"available": True, "value": -1},     # ordinary player scene, no watched thread
+            {"available": True},                  # stop
+            {"available": True, "value": False},  # released
+            {"available": True, "value": False},  # still off after external exit
+            {"available": True},                  # start
+            {"available": True, "value": True},   # resumed
+        ]
+        self.socket.results["Camera.orbit"] = {"ok": True, "following": False}
+        self.socket.results["Camera.restore"] = {"restored": True, "changed": False, "mode": "thirdPerson"}
+        orbit = json.loads(await self.harness.text("camera_orbit", ref_id="14", follow=False))
+        first = json.loads(await self.harness.text("camera_restore"))
+        second = json.loads(await self.harness.text("camera_restore"))
+        self.assertFalse(orbit["following"])
+        self.assertTrue(first["cinematicResumed"])
+        self.assertEqual(second, {"restored": True, "changed": False, "mode": "thirdPerson"})
+        camera_calls = [(name, args.get("action")) for name, args in self.socket.calls if name.startswith("Camera.")]
+        self.assertEqual(camera_calls, [
+            ("Camera.state", None), ("Camera.cinematic", "active"), ("Camera.cinematic", "watched"),
+            ("Camera.cinematic", "stop"), ("Camera.cinematic", "active"), ("Camera.orbit", None),
+            ("Camera.restore", None), ("Camera.cinematic", "active"), ("Camera.cinematic", "resume"),
+            ("Camera.cinematic", "active"), ("Camera.restore", None),
+        ])
+
+    async def test_close_menu_without_name_pins_the_top_menu_and_does_nothing_when_empty(self):
+        self.methods("UI.topMenu", "UI.closeMenu")
+        self.socket.results["UI.topMenu"] = [{"menu": "InventoryMenu"}, {"menu": None}]
+        self.socket.results["UI.closeMenu"] = {"menu": "InventoryMenu", "open": False, "changed": True}
+        result = json.loads(await self.harness.text("close_menu"))
+        empty = json.loads(await self.harness.text("close_menu"))
+        self.assertTrue(result["changed"])
+        self.assertFalse(empty["changed"])
+        self.assertEqual([args for method, args in self.socket.calls if method == "UI.closeMenu"],
+                         [{"name": "InventoryMenu", "wait": True, "topOnly": True}])
 
     async def test_story_routes_choices_from_a_decision_through_end(self):
         self.socket.results["Console.execute"] = [

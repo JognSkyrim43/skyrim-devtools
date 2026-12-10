@@ -125,7 +125,20 @@ So: one process for the whole batch, one call per step, structured state over sc
   the matching location prompt if it appears, and takes the given zero-based choices. It handles
   tutorials, waits through blocked transitions and retries an unacknowledged first Next once.
   See `waits`, `popups` and `trail` in the result. Add `story` for a direct console start, or
-  `until_beat` to stop at a beat. Explicit `steps` work for scripted controls.
+  `until_beat` to stop at a beat. Explicit `steps` work for scripted controls. Pass the full script ID
+  as `version`, or use `story="example", variant="f"` to start `example-f`.
+- `vn_advance(until="end")` reports `beatSamples`, including short automatic beats when the log is
+  available. It still stops for choices. `read=false` omits line text and keeps beat samples.
+- `camera_orbit(ref_id=..., follow=false)` keeps framing fixed for equip and unequip comparisons.
+  `camera_restore()` can be called repeatedly and reports the actual camera mode and FOV.
+- `place(form_id=..., forward=96, right=24)` places a prop in front and to the right of the player.
+  Use `anchor_ref_id` for another actor. The downward probe picks the first upward-facing surface.
+  Use `probe_up` and `probe_down` to select the height range for a table or floor.
+- `actor_test_outfit(ref_id=..., hold_s=120)` keeps worn clothing and armor off an NPC during a
+  disposable test. Use `keep=[...]` for prop base form IDs. `action="restore"` ends the hold
+  early and verifies re-equipping. Avoid saving during the hold.
+- `screenshot(zoom=3, max_width=1024, upscale=true)` enlarges the center crop to 1024 px wide.
+  `close_menu()` closes the top interactive game menu if one is open.
 - Use `hud_text(since=...)` with the `hudCursor` from `talk_to` to read buffered HUD text after it
   fades, or `hud_text(mark=true)` before a manual trigger. A subsequent read can wait for the first
   new entry with `timeout_s`. Use `wait_seconds` for a fixed delay and `wait_for` for an observable condition.
@@ -279,7 +292,7 @@ the showcase composer shows the active kinds in the status panel.
 | `deathLoop` | `deathCount` (2) deaths within `deathWindowMin` (10 min), or that many within `deathNearDist` (1500 units) of one spot | kit up, level, avoid, or the invulnerable fallback |
 | `fellOrOutOfBounds` | falling `fallTimeS` (3 s), `fallDrop` (2000 units) below the last ground, or swimming `swimStallS` (30 s) without getting `swimProgressDist` (600) away | `player.moveto`, `coc`, or reload |
 | `blindCamera` | the camera pitch is beyond `pitchLimitDeg` (70) for `pitchBlindS` (15 s), or a `screenshot` is mostly black (`blindMeanLuma` 12) or one colour (`blindDominantShare` 0.92) | look level, check for a menu or fade |
-| `menuLeftOpen` | a non-HUD menu is open `menuOpenS` (30 s) with no input request | close it |
+| `menuLeftOpen` | a menu that pauses the game or takes menu input is open `menuOpenS` (30 s) with no input request | close it |
 | `paused` | the game is paused with no menu open, or (windowed runs) not the foreground window, for `notFocusedS` (5 s) | close the menu or refocus |
 | `lowFps` | fps under `lowFpsBelow` (30) for `lowFpsS` (10 s), or one frame over `hitchMs` (1000 ms; held 30 s) | pause actions, `perf_hitches` |
 | `overEncumbered` | carried weight above the carry limit | drop or store items |

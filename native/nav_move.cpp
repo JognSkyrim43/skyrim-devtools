@@ -308,8 +308,11 @@ namespace
         RE::NiPoint3 priorPosition;
         RE::BSTPoint2<float> priorRotation;
         float priorWorldFov;
-        float priorFirstPersonFov;
         std::uint64_t epoch;
+        std::optional<float> lens;
+        bool follow = true;
+        RE::NiPoint3 aimPoint;
+        double bearing;
     };
     std::optional<Orbit> orbit;
 
@@ -344,30 +347,34 @@ namespace
         return fov;
     }
 
-    Json RestoreOrbit(RE::PlayerCamera& camera)
+    bool RestoreOrbit(RE::PlayerCamera& camera)
     {
         auto frame = std::exchange(orbit, std::nullopt);
-        if (!frame || !camera.IsInFreeCameraMode() || frame->epoch != state::epoch) {
-            return Json{ { "restored", false } };
+        if (!frame || frame->epoch != state::epoch) return false;
+        const bool owned = camera.IsInFreeCameraMode();
+        if (owned) {
+            if (frame->priorState == camera.currentState) {
+                const auto free = static_cast<RE::FreeCameraState*>(camera.currentState.get());
+                free->translation = frame->priorPosition;
+                free->rotation = frame->priorRotation;
+            } else {
+                camera.ToggleFreeCameraMode(false);
+                if (camera.currentState != frame->priorState) camera.SetState(frame->priorState.get());
+            }
         }
-        if (frame->priorState == camera.currentState) {
-            const auto free = static_cast<RE::FreeCameraState*>(camera.currentState.get());
-            free->translation = frame->priorPosition;
-            free->rotation = frame->priorRotation;
-        } else {
-            camera.ToggleFreeCameraMode(false);
-            if (camera.currentState != frame->priorState) camera.SetState(frame->priorState.get());
+        const auto data = camera.GetRuntimeData2();
+        if (frame->lens && data.worldFOV == *frame->lens) {
+            ApplyFov(camera, frame->priorWorldFov, data.firstPersonFOV);
         }
-        ApplyFov(camera, frame->priorWorldFov, frame->priorFirstPersonFov);
-        return Json{ { "restored", true } };
+        return true;
     }
 
-    RE::NiPoint3 PlaceOrbit(RE::FreeCameraState& free, const Orbit& frame, RE::Actor& actor, const RE::NiPoint3& target)
+    RE::NiPoint3 PlaceOrbit(RE::FreeCameraState& free, const Orbit& frame)
     {
         // The yaw describes where to stand around the actor. The view points back toward the node.
-        const auto bearing = actor.GetAngleZ() + frame.yaw;
+        const auto bearing = frame.bearing + frame.yaw;
         const auto planar = frame.distance * std::cos(frame.pitch);
-        free.translation = target + RE::NiPoint3{ static_cast<float>(planar * std::sin(bearing)),
+        free.translation = frame.aimPoint + RE::NiPoint3{ static_cast<float>(planar * std::sin(bearing)),
             static_cast<float>(planar * std::cos(bearing)), static_cast<float>(frame.distance * std::sin(frame.pitch)) };
         free.rotation.x = static_cast<float>(frame.pitch);
         free.rotation.y = static_cast<float>(WrapPi(bearing + pi));
@@ -378,16 +385,24 @@ namespace
     {
         if (!orbit) return;
         const auto camera = RE::PlayerCamera::GetSingleton();
-        if (!camera || !camera->IsInFreeCameraMode() || orbit->epoch != state::epoch) {
-            orbit.reset();
+        if (!camera) return;
+        if (!camera->IsInFreeCameraMode() || orbit->epoch != state::epoch) {
+            RestoreOrbit(*camera);
             return;
         }
         const auto ref = orbit->actor.get();
         const auto actor = ref ? ref->As<RE::Actor>() : nullptr;
         const auto node = actor ? FindNode(*actor, orbit->node) : nullptr;
         const auto player = RE::PlayerCharacter::GetSingleton();
-        if (!node || !player || actor->GetParentCell() != player->GetParentCell()) return;
-        PlaceOrbit(*static_cast<RE::FreeCameraState*>(camera->currentState.get()), *orbit, *actor, node->world.translate);
+        if (!node || !player || actor->GetParentCell() != player->GetParentCell()) {
+            RestoreOrbit(*camera);
+            return;
+        }
+        if (orbit->follow) {
+            orbit->aimPoint = node->world.translate;
+            orbit->bearing = actor->GetAngleZ();
+        }
+        PlaceOrbit(*static_cast<RE::FreeCameraState*>(camera->currentState.get()), *orbit);
     }
 
     Json CameraState()
@@ -413,7 +428,7 @@ namespace
         const auto& data = camera->GetRuntimeData2();
         out["worldFov"] = Round(data.worldFOV, 100.0);
         out["firstPersonFov"] = Round(data.firstPersonFOV, 100.0);
-        out["orbit"] = orbit.has_value();
+        out["orbit"] = orbit && orbit->epoch == state::epoch && camera->IsInFreeCameraMode();
         if (const auto third = ThirdPerson()) {
             out["zoom"] = Round(third->currentZoomOffset, 1000.0);
             out["targetZoom"] = Round(third->targetZoomOffset, 1000.0);
@@ -436,6 +451,13 @@ namespace devtools::nav
 DEVTOOLS_MODULE(NavMove)
 {
     AddTicker(TickOrbit);
+    OnSkseMessage([](SKSE::MessagingInterface::Message& message) {
+        if (message.type == SKSE::MessagingInterface::kPreLoadGame ||
+            message.type == SKSE::MessagingInterface::kNewGame) {
+            std::lock_guard lock(Lock());
+            if (const auto camera = RE::PlayerCamera::GetSingleton()) RestoreOrbit(*camera);
+        }
+    });
     input::SetPollListener([](float seconds, input::Drive& drive) {
         std::lock_guard lock(Lock());
         Tick tick{ seconds, Now(), drive };
@@ -586,6 +608,7 @@ DEVTOOLS_MODULE(NavMove)
         }
         if (params.contains("fov")) {
             ApplyFov(*camera, fov, camera->GetRuntimeData2().firstPersonFOV);
+            if (orbit) orbit->lens = fov;
         }
         return Json{ { "requested", params } };
     }, main);
@@ -637,7 +660,7 @@ DEVTOOLS_MODULE(NavMove)
     }, main);
 
     Register("Camera.orbit", [](const Json& params) {
-        AllowOnly(params, { "refID", "node", "distance", "yawDeg", "pitchDeg", "fov", "loadEpoch" });
+        AllowOnly(params, { "refID", "node", "distance", "yawDeg", "pitchDeg", "fov", "follow", "loadEpoch" });
         RequirePlayable(params);
         std::lock_guard lock(Lock());
         const auto camera = RE::PlayerCamera::GetSingleton();
@@ -651,11 +674,12 @@ DEVTOOLS_MODULE(NavMove)
         const auto distance = Optional<float>(params, "distance", 120.0F);
         const auto yaw = Optional<double>(params, "yawDeg", 0.0);
         const auto pitch = Optional<double>(params, "pitchDeg", 10.0);
-        if (orbit && (!camera->IsInFreeCameraMode() || orbit->epoch != state::epoch)) orbit.reset();
-        const auto fov = ReadFov(params, orbit ? camera->GetRuntimeData2().worldFOV : 55.0F);
+        const auto follow = Optional<bool>(params, "follow", true);
+        const auto fov = params.contains("fov") ? std::optional<float>(ReadFov(params, 55.0F)) : std::nullopt;
         if (!(distance >= 16 && distance <= 1500 && std::isfinite(yaw) && std::abs(pitch) <= 85)) {
             throw RpcError(code::invalidParams, "distance is 16-1500, pitchDeg is -85 to 85, yawDeg must be finite");
         }
+        if (orbit && (!camera->IsInFreeCameraMode() || orbit->epoch != state::epoch)) RestoreOrbit(*camera);
         if (!orbit) {
             auto prior = camera->currentState;
             if (!prior) throw RpcError(code::notReady, "No active camera state");
@@ -664,7 +688,8 @@ DEVTOOLS_MODULE(NavMove)
             if (!camera->IsInFreeCameraMode()) throw RpcError(code::notReady, "The game did not enter free camera");
             const auto free = static_cast<RE::FreeCameraState*>(camera->currentState.get());
             orbit = Orbit{ actor->GetHandle(), name, distance, Rad(yaw), Rad(pitch), prior,
-                free->translation, free->rotation, data.worldFOV, data.firstPersonFOV, state::epoch };
+                free->translation, free->rotation, data.worldFOV, state::epoch,
+                std::nullopt, follow, node->world.translate, actor->GetAngleZ() };
         }
         auto& frame = *orbit;
         frame.actor = actor->GetHandle();
@@ -672,17 +697,30 @@ DEVTOOLS_MODULE(NavMove)
         frame.distance = distance;
         frame.yaw = Rad(yaw);
         frame.pitch = Rad(pitch);
+        frame.follow = follow;
+        frame.aimPoint = node->world.translate;
+        frame.bearing = actor->GetAngleZ();
         const auto free = static_cast<RE::FreeCameraState*>(camera->currentState.get());
-        const auto position = PlaceOrbit(*free, frame, *actor, node->world.translate);
-        ApplyFov(*camera, fov, camera->GetRuntimeData2().firstPersonFOV);
+        const auto position = PlaceOrbit(*free, frame);
+        if (fov) {
+            ApplyFov(*camera, *fov, camera->GetRuntimeData2().firstPersonFOV);
+            frame.lens = fov;
+        }
         return Json{ { "ok", true }, { "node", name }, { "pos", Point(position) },
-            { "aimPoint", Point(node->world.translate) }, { "fov", fov } };
+            { "aimPoint", Point(frame.aimPoint) }, { "fov", camera->GetRuntimeData2().worldFOV }, { "following", follow } };
     }, main);
 
     Register("Camera.restore", [](const Json& params) {
         AllowOnly(params, { "loadEpoch" });
         RequirePlayable(params);
         std::lock_guard lock(Lock());
-        return RestoreOrbit(*RE::PlayerCamera::GetSingleton());
+        const auto camera = RE::PlayerCamera::GetSingleton();
+        if (!camera) throw RpcError(code::notReady, "No player camera");
+        const auto changed = RestoreOrbit(*camera);
+        auto result = CameraState();
+        result["restored"] = !orbit;
+        result["changed"] = changed;
+        result["freeCamera"] = camera->IsInFreeCameraMode();
+        return result;
     }, main);
 }
