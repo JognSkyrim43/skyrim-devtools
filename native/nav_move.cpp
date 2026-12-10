@@ -3,6 +3,7 @@
 // The per-poll movement driver plus Move.* and Camera.*. Movement holds ordinary controls
 // (Forward, Strafe Left, Sprint ...) through the input module, so the game moves the player
 // with its own animation, collision and speed; only facing is written directly.
+#include "console.h"
 #include "events.h"
 #include "methods.h"
 #include "nav_common.h"
@@ -296,6 +297,99 @@ namespace
     constexpr std::array<const char*, 13> modeNames{ "firstPerson", "autoVanity", "vats", "free", "ironSights",
         "furniture", "transition", "tween", "animated", "thirdPerson", "mount", "bleedout", "dragon" };
 
+    struct Orbit
+    {
+        RE::ObjectRefHandle actor;
+        std::string node;
+        float distance;
+        double yaw;
+        double pitch;
+        RE::BSTSmartPointer<RE::TESCameraState> priorState;
+        RE::NiPoint3 priorPosition;
+        RE::BSTPoint2<float> priorRotation;
+        float priorWorldFov;
+        float priorFirstPersonFov;
+        std::uint64_t epoch;
+    };
+    std::optional<Orbit> orbit;
+
+    std::string NodeName(std::string node)
+    {
+        if (node == "head") return "NPC Head [Head]";
+        if (node == "pelvis") return "NPC Pelvis [Pelv]";
+        if (node == "chest") return "NPC Spine2 [Spn2]";
+        return node;
+    }
+
+    RE::NiAVObject* FindNode(RE::TESObjectREFR& ref, const std::string& name)
+    {
+        const auto root = ref.Get3D();
+        return root ? root->GetObjectByName(RE::BSFixedString(name)) : nullptr;
+    }
+
+    void ApplyFov(RE::PlayerCamera& camera, float world, float first)
+    {
+        // Use the engine's FOV command, which also applies the lens to the rendered camera.
+        (void)console::Run(std::format("fov {:.4f} {:.4f}", world, first), nullptr);
+        camera.GetRuntimeData2().worldFOV = world;
+        camera.GetRuntimeData2().firstPersonFOV = first;
+    }
+
+    float ReadFov(const Json& params, float fallback)
+    {
+        const auto fov = Optional<float>(params, "fov", fallback);
+        if (!std::isfinite(fov) || fov < 5.0F || fov > 150.0F) {
+            throw RpcError(code::invalidParams, "fov is 5 to 150 degrees");
+        }
+        return fov;
+    }
+
+    Json RestoreOrbit(RE::PlayerCamera& camera)
+    {
+        auto frame = std::exchange(orbit, std::nullopt);
+        if (!frame || !camera.IsInFreeCameraMode() || frame->epoch != state::epoch) {
+            return Json{ { "restored", false } };
+        }
+        if (frame->priorState == camera.currentState) {
+            const auto free = static_cast<RE::FreeCameraState*>(camera.currentState.get());
+            free->translation = frame->priorPosition;
+            free->rotation = frame->priorRotation;
+        } else {
+            camera.ToggleFreeCameraMode(false);
+            if (camera.currentState != frame->priorState) camera.SetState(frame->priorState.get());
+        }
+        ApplyFov(camera, frame->priorWorldFov, frame->priorFirstPersonFov);
+        return Json{ { "restored", true } };
+    }
+
+    RE::NiPoint3 PlaceOrbit(RE::FreeCameraState& free, const Orbit& frame, RE::Actor& actor, const RE::NiPoint3& target)
+    {
+        // The yaw describes where to stand around the actor. The view points back toward the node.
+        const auto bearing = actor.GetAngleZ() + frame.yaw;
+        const auto planar = frame.distance * std::cos(frame.pitch);
+        free.translation = target + RE::NiPoint3{ static_cast<float>(planar * std::sin(bearing)),
+            static_cast<float>(planar * std::cos(bearing)), static_cast<float>(frame.distance * std::sin(frame.pitch)) };
+        free.rotation.x = static_cast<float>(frame.pitch);
+        free.rotation.y = static_cast<float>(WrapPi(bearing + pi));
+        return free.translation;
+    }
+
+    void TickOrbit(Tick&)
+    {
+        if (!orbit) return;
+        const auto camera = RE::PlayerCamera::GetSingleton();
+        if (!camera || !camera->IsInFreeCameraMode() || orbit->epoch != state::epoch) {
+            orbit.reset();
+            return;
+        }
+        const auto ref = orbit->actor.get();
+        const auto actor = ref ? ref->As<RE::Actor>() : nullptr;
+        const auto node = actor ? FindNode(*actor, orbit->node) : nullptr;
+        const auto player = RE::PlayerCharacter::GetSingleton();
+        if (!node || !player || actor->GetParentCell() != player->GetParentCell()) return;
+        PlaceOrbit(*static_cast<RE::FreeCameraState*>(camera->currentState.get()), *orbit, *actor, node->world.translate);
+    }
+
     Json CameraState()
     {
         const auto camera = RE::PlayerCamera::GetSingleton();
@@ -319,6 +413,7 @@ namespace
         const auto& data = camera->GetRuntimeData2();
         out["worldFov"] = Round(data.worldFOV, 100.0);
         out["firstPersonFov"] = Round(data.firstPersonFOV, 100.0);
+        out["orbit"] = orbit.has_value();
         if (const auto third = ThirdPerson()) {
             out["zoom"] = Round(third->currentZoomOffset, 1000.0);
             out["targetZoom"] = Round(third->targetZoomOffset, 1000.0);
@@ -340,6 +435,7 @@ namespace devtools::nav
 
 DEVTOOLS_MODULE(NavMove)
 {
+    AddTicker(TickOrbit);
     input::SetPollListener([](float seconds, input::Drive& drive) {
         std::lock_guard lock(Lock());
         Tick tick{ seconds, Now(), drive };
@@ -451,6 +547,11 @@ DEVTOOLS_MODULE(NavMove)
         std::lock_guard lock(Lock());
         auto& player = Player();
         const auto camera = RE::PlayerCamera::GetSingleton();
+        const auto fov = ReadFov(params, 80.0F);
+        if (orbit && (params.contains("mode") || params.contains("yawDeg") || params.contains("pitchDeg") ||
+                params.contains("zoom"))) {
+            throw RpcError(code::busy, "Restore the orbit before changing camera mode, aim or distance");
+        }
         if (params.contains("mode")) {
             const auto mode = Require<std::string>(params, "mode");
             if (mode == "first") {
@@ -461,11 +562,16 @@ DEVTOOLS_MODULE(NavMove)
                 throw RpcError(code::invalidParams, "mode is first or third");
             }
         }
+        const auto free = camera->IsInFreeCameraMode() ? static_cast<RE::FreeCameraState*>(camera->currentState.get()) : nullptr;
         if (params.contains("yawDeg")) {
-            FaceHeading(player, Rad(Require<double>(params, "yawDeg")));
+            const auto yaw = Rad(Require<double>(params, "yawDeg"));
+            if (free) free->rotation.y = static_cast<float>(WrapPi(yaw));
+            else FaceHeading(player, yaw);
         }
         if (params.contains("pitchDeg")) {
-            FacePitch(player, Rad(Require<double>(params, "pitchDeg")));
+            const auto pitch = Rad(Require<double>(params, "pitchDeg"));
+            if (free) free->rotation.x = static_cast<float>(std::clamp(pitch, -Rad(85.0), Rad(85.0)));
+            else FacePitch(player, pitch);
         }
         if (params.contains("zoom")) {
             const auto zoom = Require<float>(params, "zoom");
@@ -479,43 +585,104 @@ DEVTOOLS_MODULE(NavMove)
             }
         }
         if (params.contains("fov")) {
-            const auto fov = Require<float>(params, "fov");
-            if (fov < 5.0F || fov > 150.0F) {
-                throw RpcError(code::invalidParams, "fov is 5 to 150 degrees");
-            }
-            camera->GetRuntimeData2().worldFOV = fov;
+            ApplyFov(*camera, fov, camera->GetRuntimeData2().firstPersonFOV);
         }
         return Json{ { "requested", params } };
     }, main);
 
     Register("Camera.lookAt", [](const Json& params) {
-        AllowOnly(params, { "refID", "x", "y", "z", "loadEpoch" });
+        AllowOnly(params, { "refID", "x", "y", "z", "node", "loadEpoch" });
         RequirePlayable(params);
         std::lock_guard lock(Lock());
         auto& player = Player();
+        if (orbit) throw RpcError(code::busy, "Restore the orbit before aiming the camera");
+        const auto camera = RE::PlayerCamera::GetSingleton();
         RE::NiPoint3 target;
         Json describe = nullptr;
         if (params.contains("refID")) {
             const auto ref = RequireRef(params["refID"]);
             target = ref->GetPosition();
-            // Chest height for an actor; the middle of the visible model for anything else,
-            // since many origins sit on the floor or at a corner of the mesh.
-            if (ref->Is(RE::FormType::ActorCharacter)) {
-                target.z += 90.0F;
+            if (ref->As<RE::Actor>() || params.contains("node")) {
+                const auto name = NodeName(Optional<std::string>(params, "node", "head"));
+                if (const auto node = FindNode(*ref, name)) {
+                    target = node->world.translate;
+                } else if (!params.contains("node") && ref->As<RE::Actor>()) {
+                    target.z += ref->GetHeight() * 0.9F;
+                } else {
+                    throw RpcError(code::notFound, "No loaded 3D node " + name);
+                }
             } else if (const auto root = ref->Get3D(); root && root->worldBound.radius > 0.0F) {
                 target = root->worldBound.center;
             }
             describe = DescribeRef(ref);
         } else {
+            if (params.contains("node")) throw RpcError(code::invalidParams, "node requires refID");
             target = { Require<float>(params, "x"), Require<float>(params, "y"), Require<float>(params, "z") };
         }
-        auto eye = player.GetPosition();
-        eye.z += 110.0F;
+        const auto eye = RE::PlayerCamera::GetActiveCameraPosition();
         const auto heading = HeadingTo(eye, target);
-        const auto pitch = std::atan2(static_cast<double>(eye.z - target.z), Dist2D(eye, target));
-        FaceHeading(player, heading);
-        FacePitch(player, pitch);
-        return Json{ { "target", describe.is_null() ? Point(target) : describe }, { "headingDeg", Round(Deg(heading), 100.0) },
+        const auto pitch = std::clamp(std::atan2(static_cast<double>(eye.z - target.z), Dist2D(eye, target)),
+            -Rad(85.0), Rad(85.0));
+        if (camera->IsInFreeCameraMode()) {
+            const auto free = static_cast<RE::FreeCameraState*>(camera->currentState.get());
+            free->rotation.x = static_cast<float>(pitch);
+            free->rotation.y = static_cast<float>(heading);
+        } else {
+            FaceHeading(player, heading);
+            FacePitch(player, pitch);
+        }
+        return Json{ { "target", describe.is_null() ? Point(target) : describe }, { "aimPoint", Point(target) },
+            { "headingDeg", Round(Deg(heading), 100.0) },
             { "pitchDeg", Round(Deg(pitch), 100.0) }, { "distance", Round(Dist3D(eye, target)) } };
+    }, main);
+
+    Register("Camera.orbit", [](const Json& params) {
+        AllowOnly(params, { "refID", "node", "distance", "yawDeg", "pitchDeg", "fov", "loadEpoch" });
+        RequirePlayable(params);
+        std::lock_guard lock(Lock());
+        const auto camera = RE::PlayerCamera::GetSingleton();
+        if (!params.contains("refID")) throw RpcError(code::invalidParams, "refID is required");
+        const auto actor = RequireRef(params["refID"])->As<RE::Actor>();
+        const auto name = NodeName(Optional<std::string>(params, "node", "pelvis"));
+        const auto node = actor ? FindNode(*actor, name) : nullptr;
+        if (!node || actor->GetParentCell() != Player().GetParentCell()) {
+            throw RpcError(code::notFound, "A loaded actor in the player's cell with node " + name + " is required");
+        }
+        const auto distance = Optional<float>(params, "distance", 120.0F);
+        const auto yaw = Optional<double>(params, "yawDeg", 0.0);
+        const auto pitch = Optional<double>(params, "pitchDeg", 10.0);
+        if (orbit && (!camera->IsInFreeCameraMode() || orbit->epoch != state::epoch)) orbit.reset();
+        const auto fov = ReadFov(params, orbit ? camera->GetRuntimeData2().worldFOV : 55.0F);
+        if (!(distance >= 16 && distance <= 1500 && std::isfinite(yaw) && std::abs(pitch) <= 85)) {
+            throw RpcError(code::invalidParams, "distance is 16-1500, pitchDeg is -85 to 85, yawDeg must be finite");
+        }
+        if (!orbit) {
+            auto prior = camera->currentState;
+            if (!prior) throw RpcError(code::notReady, "No active camera state");
+            const auto data = camera->GetRuntimeData2();
+            if (!camera->IsInFreeCameraMode()) camera->ToggleFreeCameraMode(false);
+            if (!camera->IsInFreeCameraMode()) throw RpcError(code::notReady, "The game did not enter free camera");
+            const auto free = static_cast<RE::FreeCameraState*>(camera->currentState.get());
+            orbit = Orbit{ actor->GetHandle(), name, distance, Rad(yaw), Rad(pitch), prior,
+                free->translation, free->rotation, data.worldFOV, data.firstPersonFOV, state::epoch };
+        }
+        auto& frame = *orbit;
+        frame.actor = actor->GetHandle();
+        frame.node = name;
+        frame.distance = distance;
+        frame.yaw = Rad(yaw);
+        frame.pitch = Rad(pitch);
+        const auto free = static_cast<RE::FreeCameraState*>(camera->currentState.get());
+        const auto position = PlaceOrbit(*free, frame, *actor, node->world.translate);
+        ApplyFov(*camera, fov, camera->GetRuntimeData2().firstPersonFOV);
+        return Json{ { "ok", true }, { "node", name }, { "pos", Point(position) },
+            { "aimPoint", Point(node->world.translate) }, { "fov", fov } };
+    }, main);
+
+    Register("Camera.restore", [](const Json& params) {
+        AllowOnly(params, { "loadEpoch" });
+        RequirePlayable(params);
+        std::lock_guard lock(Lock());
+        return RestoreOrbit(*RE::PlayerCamera::GetSingleton());
     }, main);
 }

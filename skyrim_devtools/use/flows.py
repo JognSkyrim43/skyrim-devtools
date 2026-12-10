@@ -508,9 +508,67 @@ async def enter_cell(native, manager, cell, timeout_s):
     return {"ok": bool(arrival.get("arrived")), "cell": editor, "reason": arrival.get("reason")}
 
 
+async def teleport_near_interior(native, manager, target, offset, timeout_s, close_greeting):
+    """Load the destination before sampling the NPC, then use a point on their floor."""
+    ref_id = target["refID"]
+    me = await native("Player.state")
+    cell_id = target["cell"].get("formID")
+    out = {"ok": False, "mode": "teleport"}
+    if not cell_id or (me.get("cell") or {}).get("formID") != cell_id:
+        entered = await enter_cell(native, manager, target["cell"], timeout_s)
+        if entered.get("reason") == "cell-has-no-editor-id" and cell_id:
+            # Enter unnamed interiors by reference, then still verify the live actor and actual landing.
+            await native("Player.teleport", refID=ref_id, retry_on_disconnect=False)
+            arrival = await wait_for_arrival(manager, target["cell"], None, timeout_s)
+            entered = {"ok": bool(arrival.get("arrived")), "cell": cell_id, "reason": arrival.get("reason")}
+        out["enteredCell"] = entered
+        if not entered["ok"]:
+            return {**out, "reason": "cell-entry-failed"}
+        me = await native("Player.state")
+    npc = await native("Ref.get", refID=ref_id)
+    if not npc.get("loaded") or (npc.get("cell") or {}).get("formID") != (me.get("cell") or {}).get("formID"):
+        return {**out, "reason": "npc-not-here", "npcCell": npc.get("cell"), "playerCell": me.get("cell")}
+    pos = npc["pos"]
+    epoch = (await manager.call("Events.snapshot")).get("loadEpoch")
+    # Limit the standoff indoors and look for a reachable navmesh point on the same floor.
+    # A raw XY offset can land through a wall or on the far side of a railing.
+    heading = math.atan2(me["pos"][0] - pos[0], me["pos"][1] - pos[1])
+    distance = min(150, offset)
+    for radius in dict.fromkeys((distance, min(distance, 64), 0)):
+        for turn in ((0, 90, -90, 180) if radius else (0,)):
+            angle = heading + math.radians(turn)
+            x, y = pos[0] + radius * math.sin(angle), pos[1] + radius * math.cos(angle)
+            plan = await native("Nav.plan", x=x, y=y, z=pos[2], loadEpoch=epoch, **{"from": pos})
+            if not (plan.get("complete") and plan.get("goalOnMesh") and plan.get("points")):
+                continue
+            floor = plan.get("goalLevelZ")
+            if floor is None or abs(floor - pos[2]) > 60 or plan.get("length", 0) > radius * 2 + 30:
+                continue
+            x, y, _ = plan["points"][-1]
+            yaw = math.degrees(math.atan2(pos[0] - x, pos[1] - y)) % 360
+            await native("Player.teleport", x=x, y=y, z=floor + 20, yawDeg=yaw, loadEpoch=epoch, retry_on_disconnect=False)
+            await asyncio.sleep(0.4)
+            me = await native("Player.state")
+            npc = await native("Ref.get", refID=ref_id)
+            gap = math.dist(me["pos"], npc["pos"])
+            out.update(distance=round(gap), player={k: me.get(k) for k in ("cell", "pos")})
+            if (npc.get("loaded") and me.get("cell") == npc.get("cell") and
+                    gap <= max(96, distance + 35) and abs(me["pos"][2] - npc["pos"][2]) <= 65):
+                out["ok"] = True
+                greeting = await native("Dialogue.state")
+                if greeting.get("open"):
+                    out["greetingOpened"] = True
+                    if close_greeting:
+                        out["greetingClosed"] = not (await native("Dialogue.close")).get("open")
+                return out
+    return {**out, "reason": "no-nearby-landing"}
+
+
 async def teleport_near_resolved(native, manager, target, offset, timeout_s, close_greeting=True):
     """teleport_near, and when the NPC is not where its saved position says (npc-not-here: its cell was not loaded)
     go to the NPC's cell first, look the NPC up again at its loaded position and teleport once more."""
+    if (target.get("cell") or {}).get("interior") and manager.has_method("Nav.plan"):
+        return await teleport_near_interior(native, manager, target, offset, timeout_s, close_greeting)
     trip = await teleport_near(native, manager, target, offset, timeout_s, close_greeting)
     if trip.get("reason") != "npc-not-here":
         return trip

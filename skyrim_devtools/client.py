@@ -292,8 +292,8 @@ class Session:
     async def camera_set(self, mode=None, yaw_deg=None, pitch_deg=None, zoom=None, fov=None):
         return await self._call_set("Camera.set", mode=mode, yawDeg=yaw_deg, pitchDeg=pitch_deg, zoom=zoom, fov=fov)
 
-    async def camera_look_at(self, ref_id=None, x=None, y=None, z=None):
-        return await self._call_set("Camera.lookAt", refID=ref_id, x=x, y=y, z=z)
+    async def camera_look_at(self, ref_id=None, x=None, y=None, z=None, node=None):
+        return await self._call_set("Camera.lookAt", refID=ref_id, x=x, y=y, z=z, node=node)
 
     async def nav_goto(self, goal, mode="input", timeout_s=None, **options):
         """Start a navigation process; follow it with nav_status or wait_nav."""

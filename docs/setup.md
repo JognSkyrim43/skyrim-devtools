@@ -120,9 +120,10 @@ powershell -NoProfile -ExecutionPolicy RemoteSigned -File "$scratch/host.ps1" in
 **Focus.** The plugin never activates the game window. `game_focus` and the capture task's re-focus run in a
 process outside the game. The local MCP server starts `skyrim_devtools/use/focus.py` with a timeout and passes its
 foreground permission to the helper when Windows allows it (`AllowSetForegroundWindow`). The helper tries direct
-activation, briefly attaches to the current foreground thread, then tries minimizing and restoring Skyrim.
-As a last resort it can minimize the application blocking Skyrim. The reply reports the actual foreground title
-and PID. Check `foreground=true` before sending input. An unresponsive game window is skipped with
+activation, attachment to the foreground thread, and minimizing and restoring Skyrim. It can also click an exposed
+point in the game window or minimize a blocking application. For a Windows ShellExperienceHost notification, the
+click comes right after direct activation. The reply reports the foreground title and PID and identifies the blocking
+process when available. Check `foreground=true` before sending input. An unresponsive game window is skipped with
 `reason=not-responding`. The helper sends no keys. `game_focus` requires the MCP server on the game PC.
 `Window.focus` in the plugin is read-only. The capture task uses `Restore-GameFocus` in `host.ps1`.
 

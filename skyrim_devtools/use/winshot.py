@@ -6,13 +6,12 @@ PowerShell child, so it needs the window visible and in front on the machine run
 """
 
 import asyncio
-import base64
 import os
 import sys
 import tempfile
 
 SCRIPT = r"""
-param([string]$Out, [int]$MaxWidth = 0)
+param([string]$Out, [int]$MaxWidth = 0, [string]$Crop = '')
 Add-Type -AssemblyName System.Drawing
 Add-Type @"
 using System; using System.Runtime.InteropServices;
@@ -30,6 +29,13 @@ $h = $p.MainWindowHandle
 $r = New-Object WS2+RECT; [WS2]::GetClientRect($h, [ref]$r) | Out-Null
 $pt = New-Object WS2+POINT; [WS2]::ClientToScreen($h, [ref]$pt) | Out-Null
 if ($r.R -lt 16 -or $r.B -lt 16) { 'minimised'; exit 1 }
+if ($Crop) {
+  $c = $Crop.Split(',') | ForEach-Object { [double]::Parse($_, [Globalization.CultureInfo]::InvariantCulture) }
+  $pt.X += [int][Math]::Floor($c[0] * $r.R)
+  $pt.Y += [int][Math]::Floor($c[1] * $r.B)
+  $r.R = [int][Math]::Max(1, [Math]::Floor($c[2] * $r.R))
+  $r.B = [int][Math]::Max(1, [Math]::Floor($c[3] * $r.B))
+}
 $bmp = New-Object System.Drawing.Bitmap $r.R, $r.B
 $g = [System.Drawing.Graphics]::FromImage($bmp)
 $g.CopyFromScreen($pt.X, $pt.Y, 0, 0, $bmp.Size)
@@ -43,7 +49,7 @@ def available():
     return sys.platform == "win32"
 
 
-async def capture_window(max_width=1024, timeout=20):
+async def capture_window(max_width=1024, timeout=20, *, crop=None):
     """(png bytes, None) of the game window's client area, scaled down to max_width (never up); (None, reason) on failure."""
     if not available():
         return None, "window-capture-needs-windows"
@@ -53,8 +59,10 @@ async def capture_window(max_width=1024, timeout=20):
     try:
         script.write(SCRIPT)
         script.close()
+        crop_args = ["-Crop", ",".join(str(crop[k]) for k in ("x", "y", "w", "h"))] if crop is not None else []
         proc = await asyncio.create_subprocess_exec(
             "powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script.name, "-Out", out, "-MaxWidth", str(int(max_width or 0)),
+            *crop_args,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         try:
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout)

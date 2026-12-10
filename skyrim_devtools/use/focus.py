@@ -21,6 +21,7 @@ GAME_IMAGE = "skyrimse.exe"
 SW_MINIMIZE = 6
 SW_RESTORE = 9
 GW_OWNER = 4
+GA_ROOT = 2
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 WM_CLOSE = 0x0010
 # Windows the helper never minimises: the desktop shell has no title worth hiding and is not a popup.
@@ -53,6 +54,15 @@ class Win32:
         self.user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
         self.user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
         self.user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+        self.user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        self.user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+        self.user32.WindowFromPoint.argtypes = [wintypes.POINT]
+        self.user32.WindowFromPoint.restype = wintypes.HWND
+        self.user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        self.user32.GetAncestor.restype = wintypes.HWND
+        self.user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+        self.user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+        self.user32.mouse_event.argtypes = [wintypes.DWORD] * 4 + [wintypes.WPARAM]
         self.kernel32.OpenProcess.restype = wintypes.HANDLE
         self.kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         self.kernel32.QueryFullProcessImageNameW.argtypes = [
@@ -133,6 +143,40 @@ class Win32:
         self.user32.BringWindowToTop(hwnd)
         return ok
 
+    def click_client(self, hwnd):
+        """Click an exposed point in the game client. Never click an overlapping window."""
+        u, w = self.user32, self.wintypes
+        byref = self.ctypes.byref
+        # WindowFromPoint and cursor coordinates must agree with ClientToScreen on mixed-DPI monitors.
+        u.SetThreadDpiAwarenessContext.argtypes = [w.HANDLE]
+        u.SetThreadDpiAwarenessContext.restype = w.HANDLE
+        dpi = u.SetThreadDpiAwarenessContext(-4)  # PER_MONITOR_AWARE_V2
+        try:
+            rect, cursor = w.RECT(), w.POINT()
+            if not u.GetClientRect(hwnd, byref(rect)) or not u.GetCursorPos(byref(cursor)):
+                return False
+            if rect.right < 16 or rect.bottom < 16 or u.GetAsyncKeyState(1) & 0x8000:
+                return False
+            for x, y in ((0.5, 0.5), (0.25, 0.5), (0.75, 0.5), (0.5, 0.25), (0.5, 0.75)):
+                point = w.POINT(int(rect.right * x), int(rect.bottom * y))
+                if not u.ClientToScreen(hwnd, byref(point)) or u.GetAncestor(u.WindowFromPoint(point), GA_ROOT) != hwnd:
+                    continue
+                if not u.SetCursorPos(point.x, point.y):
+                    continue
+                try:
+                    actual = w.POINT()
+                    if not u.GetCursorPos(byref(actual)) or u.GetAncestor(u.WindowFromPoint(actual), GA_ROOT) != hwnd:
+                        continue
+                    u.mouse_event(0x0002, 0, 0, 0, 0)  # LEFTDOWN
+                    u.mouse_event(0x0004, 0, 0, 0, 0)  # LEFTUP
+                    return True
+                finally:
+                    u.SetCursorPos(cursor.x, cursor.y)
+            return False
+        finally:
+            if dpi:
+                u.SetThreadDpiAwarenessContext(dpi)
+
 
 def find_game_window(api, pid=None):
     """The visible, unowned top-level window of SkyrimSE.exe (or of `pid`), or None."""
@@ -201,6 +245,14 @@ def focus_window(api=None, pid=None, sleep=time.sleep):
     api.set_foreground(hwnd)
     if _wait_for(in_front, 0.15, sleep):
         return {**_state(api, hwnd), "method": "set-foreground"}
+    # A shell toast can hold foreground ownership through AttachThreadInput or stall the
+    # attached activation call. Try the physical input path first in that case.
+    owner, owner_pid, _, owner_title, _, _ = api.foreground()
+    image = api.image_name(owner_pid) if owner_pid else ""
+    clicked = owner and image == "shellexperiencehost.exe" and api.click_client(hwnd)
+    if clicked:
+        if _wait_for(in_front, 0.25, sleep):
+            return _state(api, hwnd, method="clicked-game", blockedBy={"image": image, "title": owner_title, "pid": owner_pid})
     _attach_and_activate(api, hwnd)
     if _wait_for(in_front, 0.2, sleep):
         return {**_state(api, hwnd), "method": "attach-input"}
@@ -226,6 +278,11 @@ def focus_window(api=None, pid=None, sleep=time.sleep):
             _attach_and_activate(api, hwnd)
         _wait_for(in_front, 0.2, sleep)
         extra["method"] = "minimized-foreign-window"
+    if not clicked and not in_front() and not api.is_iconic(hwnd) and not api.is_hung(hwnd) and api.click_client(hwnd):
+        _wait_for(in_front, 0.25, sleep)
+        extra["method"] = "clicked-game"
+        if in_front():
+            extra["blockedBy"] = {"image": image, "title": owner_title, "pid": owner_pid}
     state = _state(api, hwnd, **extra)
     if not state["foreground"]:
         state.update(reason="foreground-denied", blockedBy={"image": state.get("foregroundImage", ""),

@@ -115,6 +115,7 @@ class Win:
         self.front, self.image = POPUP, image
         self.yields, self.minimized, self.calls = yields_when_minimized, set(), []
         self.attached_to = 0
+        self.yields_on_click = False
 
     def windows(self): return list(self.table.values())
 
@@ -148,8 +149,24 @@ class Win:
             self.front = GAME
         return self.front == h
 
+    def click_client(self, h):
+        self.calls.append(("click", h))
+        if self.yields_on_click:
+            self.front = h
+        return True
+
 
 class FocusForeign(unittest.TestCase):
+
+    def test_notification_gets_a_game_click_before_a_minimize_or_attach(self):
+        api = Win(yields_when_minimized=False, image="shellexperiencehost.exe")
+        api.yields_on_click = True
+        with patch.object(focus.time, "monotonic", side_effect=iter(range(1000))):
+            result = focus.focus_window(api, sleep=no_sleep)
+        self.assertTrue(result["foreground"])
+        self.assertEqual(result["method"], "clicked-game")
+        self.assertEqual(result["blockedBy"]["image"], "shellexperiencehost.exe")
+        self.assertEqual(api.calls, [("click", GAME)])
 
     def test_minimises_a_foreign_popup_and_says_which(self):
         api = Win()

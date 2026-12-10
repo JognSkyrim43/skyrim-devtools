@@ -7,6 +7,8 @@
 #include <cmath>
 #include <limits>
 
+#undef GetObject
+
 namespace
 {
     using namespace devtools;
@@ -109,10 +111,170 @@ namespace
         Json result_;
         std::uint64_t epoch_;
     };
+
+    void DispatchStatic(ReplyPtr reply, const char* script, const char* function, IFunctionArguments* args, Json result)
+    {
+        const auto vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+        RE::BSTSmartPointer<IStackCallbackFunctor> callback(new Completion(reply, std::move(result), state::epoch));
+        if (!vm || !vm->DispatchStaticCall(script, function, args, callback)) {
+            throw RpcError(code::notReady, std::string("Papyrus function unavailable: ") + script + "." + function);
+        }
+    }
+
+    bool IsMcm(const Object& object)
+    {
+        for (auto type = object.GetTypeInfo(); type && type->IsLinkedValid(); type = type->GetParent()) {
+            if (_stricmp(type->GetName(), "SKI_ConfigBase") == 0) return true;
+        }
+        return false;
+    }
+
+    const Variable* StoredValue(const Object& object, const std::string& name)
+    {
+        const RE::BSFixedString key(name);
+        if (const auto value = object.GetProperty(key)) return value;
+        return object.GetVariable(key);
+    }
+
+    Json SettingValue(const Variable& value)
+    {
+        if (value.IsBool()) return value.GetBool();
+        if (value.IsInt()) return value.GetSInt();
+        if (value.IsFloat()) return value.GetFloat();
+        if (value.IsString()) return std::string(value.GetString());
+        if (value.IsObject() && !value.IsNoneObject()) {
+            if (const auto object = value.GetObject()) {
+                const auto global = static_cast<const RE::TESGlobal*>(object->Resolve(static_cast<RE::VMTypeID>(RE::FormType::Global)));
+                if (global) return global->value;
+            }
+        }
+        return nullptr;
+    }
+
+    Json ListStoredFields(const Object& object)
+    {
+        Json names = Json::array();
+        for (auto type = object.GetTypeInfo(); type && type->IsLinkedValid() &&
+                _stricmp(type->GetName(), "SKI_ConfigBase") != 0; type = type->GetParent()) {
+            const auto props = type->GetPropertyIter();
+            for (std::uint32_t i = 0; i < type->GetNumProperties(); ++i) {
+                if (object.GetProperty(props[i].name)) names.push_back(std::string(props[i].name.c_str()));
+            }
+            const auto variables = type->GetVariableIter();
+            for (std::uint32_t i = 0; i < type->GetNumVariables(); ++i) {
+                const std::string name = variables[i].name.c_str();
+                if (!name.starts_with("::")) names.push_back(name);
+            }
+        }
+        return names;
+    }
 }
 
 DEVTOOLS_MODULE(QuestCall)
 {
+    RegisterDeferred("MCM.get", [](const Json& params, ReplyPtr reply) {
+        AllowOnly(params, { "mod", "setting", "loadEpoch" });
+        RequirePlayable(params);
+        const auto mod = Optional<std::string>(params, "mod", "");
+        const auto setting = Optional<std::string>(params, "setting", "");
+        if (mod.size() > 128 || setting.size() > 128 || mod.find('\0') != std::string::npos ||
+                setting.find('\0') != std::string::npos || (mod.empty() && !setting.empty())) {
+            throw RpcError(code::invalidParams, "Use a menu or script name and an optional stored setting name");
+        }
+        const auto vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+        if (!vm) throw RpcError(code::notReady, "The Papyrus VM is not ready");
+        Json menus = Json::array();
+        RE::BSTSmartPointer<Object> match;
+        Json matched;
+        {
+            RE::BSSpinLockGuard guard(vm->attachedScriptsLock);
+            for (const auto& entry : vm->attachedScripts) {
+                for (const auto& attached : entry.second) {
+                    const auto object = attached.get();
+                    if (!object || !IsMcm(*object)) continue;
+                    const auto title = object->GetProperty("ModName");
+                    if (!title || !title->IsString() || title->GetString().empty()) continue;
+                    const std::string name(title->GetString());
+                    const auto script = object->GetTypeInfo()->GetName();
+                    Json menu{ { "mod", name }, { "script", script } };
+                    if (mod.empty()) {
+                        menus.push_back(std::move(menu));
+                    } else if (_stricmp(mod.c_str(), name.c_str()) == 0 || _stricmp(mod.c_str(), script) == 0 ||
+                            (_stricmp(mod.c_str(), "OStim") == 0 && _stricmp(script, "OSexIntegrationMCM") == 0)) {
+                        if (match) throw RpcError(code::invalidParams, "Multiple MCM instances match this name");
+                        match.reset(object);
+                        matched = std::move(menu);
+                    }
+                }
+            }
+        }
+        if (mod.empty()) {
+            reply->Ok(Json{ { "menus", std::move(menus) } });
+            return;
+        }
+        if (!match) throw RpcError(code::notFound, "No initialized SkyUI MCM found for " + mod);
+        const bool ostim = _stricmp(match->GetTypeInfo()->GetName(), "OSexIntegrationMCM") == 0;
+        if (setting.empty()) {
+            matched["fields"] = ListStoredFields(*match);
+            if (ostim) {
+                matched["fields"].push_back("DefaultStrapOn");
+                matched["fields"].push_back("PlayerStrapOn");
+            }
+            reply->Ok(std::move(matched));
+            return;
+        }
+        matched["setting"] = setting;
+        if (ostim && (_stricmp(setting.c_str(), "DefaultStrapOn") == 0 || _stricmp(setting.c_str(), "PlayerStrapOn") == 0)) {
+            const auto id = _stricmp(setting.c_str(), "DefaultStrapOn") == 0 ? 1 : 7;
+            auto args = RE::MakeFunctionArguments(int{ id }, RE::BSFixedString("strapon"));
+            DispatchStatic(reply, "OData", "GetEquipObjectName", args, std::move(matched));
+            return;
+        }
+        const Object* source = match.get();
+        RE::BSTSmartPointer<Object> linked;
+        auto field = setting;
+        if (const auto dot = setting.find('.'); dot != std::string::npos) {
+            const auto link = StoredValue(*source, setting.substr(0, dot));
+            if (link && link->IsObject() && !link->IsNoneObject()) linked = link->GetObject();
+            if (!linked) throw RpcError(code::notFound, "The backing script property is not bound");
+            source = linked.get();
+            field = setting.substr(dot + 1);
+        }
+        const auto value = StoredValue(*source, field);
+        if (!value) throw RpcError(code::notFound, "No stored field " + setting);
+        matched["value"] = SettingValue(*value);
+        if (matched["value"].is_null()) {
+            matched["linkedFields"] = value->IsObject() && !value->IsNoneObject() && value->GetObject() ?
+                ListStoredFields(*value->GetObject()) : Json::array();
+            matched["reason"] = "not-a-scalar";
+        }
+        reply->Ok(std::move(matched));
+    }, { .thread = Thread::Main, .timeout = std::chrono::seconds(8) });
+
+    RegisterDeferred("Camera.cinematic", [](const Json& params, ReplyPtr reply) {
+        AllowOnly(params, { "action", "loadEpoch" });
+        RequirePlayable(params);
+        const auto action = Require<std::string>(params, "action");
+        const char* function = nullptr;
+        if (action == "active") function = "IsActive";
+        else if (action == "watched") function = "WatchedScene";
+        else if (action == "resume") function = "Start";
+        else if (action == "toggleWatch") function = "WatchToggle";
+        else throw RpcError(code::invalidParams, "Unknown cinematic camera action");
+        if (!GetModuleHandleW(L"CinematicOStimCamera.dll")) {
+            reply->Ok(Json{ { "available", false } });
+            return;
+        }
+        Json result{ { "available", true } };
+        if (action == "watched") {
+            auto args = RE::MakeFunctionArguments(RE::BSFixedString("OStim"));
+            DispatchStatic(reply, "CinematicOStimCamera", function, args, std::move(result));
+        } else {
+            auto args = RE::MakeFunctionArguments();
+            DispatchStatic(reply, "CinematicOStimCamera", function, args, std::move(result));
+        }
+    }, { .thread = Thread::Main, .timeout = std::chrono::seconds(5) });
+
     RegisterDeferred("Quest.call", [](const Json& params, ReplyPtr reply) {
         AllowOnly(params, { "formID", "editorID", "script", "function", "args", "loadEpoch" });
         RequirePlayable(params);

@@ -1,4 +1,6 @@
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 from mcp.server.fastmcp.exceptions import ToolError
@@ -29,6 +31,42 @@ class VnAdvance(Base):
             await send(raw)
         send = self.socket.send
         self.socket.send = respond
+
+    async def test_beat_stop_uses_current_run_log_even_with_identical_lines(self):
+        with TemporaryDirectory() as folder:
+            log = Path(folder) / "OStimVN.log"
+            self.harness.manager.config["ostimLog"] = str(log)
+            log.write_text(
+                "scene start (thread 0, Standing) - script story-v2\n"
+                "show (scene start)\n"
+                "ModEvent OSV_Beat (story-v2:target, 0)\n"
+                "scene end (thread 0)\n"
+                "hide (scene end)\n"
+                "scene start (thread 0): story story plays its version story-v2\n"
+                "scene start (thread 0, Standing) - script story-v2\n"
+                "show (scene start)\n"
+                "ModEvent OSV_Beat (story-v2:intro, 0)\n",
+                encoding="utf-8")
+            self.script([read("Again."), read("Again.")])
+            send = self.socket.send
+
+            async def respond(raw):
+                request = json.loads(raw)
+                if request["method"] == "VN.overlay" and request["params"]["action"] == "forward":
+                    with log.open("a", encoding="utf-8") as handle:
+                        handle.write("ModEvent OSV_Beat (story-v2:target, 0)\n")
+                await send(raw)
+
+            self.socket.send = respond
+            result = await self.tool("vn_advance", until="beat:target", beats=False)
+        self.assertEqual((result["stopped"], result["story"], result["steps"]), ("beat", "story", 1))
+        self.assertEqual([line["beat"] for line in result["lines"]], ["intro", "target"])
+
+    async def test_beat_stop_refuses_to_advance_without_a_beat_source(self):
+        self.script([read("First line.")])
+        result = await self.tool("vn_advance", until="beat:target")
+        self.assertEqual(result["stopped"], "beat-unavailable")
+        self.assertEqual([c["action"] for c in self.called("VN.overlay")], ["read"])
 
     async def test_stops_at_a_choice_with_indexed_options_and_collects_lines(self):
         self.script([read("One."), read("Two."), read("Three.", choices=["Stay", "Go"])])

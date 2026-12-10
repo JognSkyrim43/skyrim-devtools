@@ -4,6 +4,7 @@ import asyncio
 from contextlib import suppress
 from functools import partial
 import json
+import os
 from pathlib import Path
 import re
 import time
@@ -20,6 +21,7 @@ START = re.compile(r"scene start \(thread (\d+), ([^)]*)\)(.*)")
 SCRIPT = re.compile(r" - script (\S+)")
 END = re.compile(r"scene end \(thread (\d+)\)")
 RUN = re.compile(r"ModEvent OSV_ScriptRun(Start|End) \((\{.*\}),\s*(-?\d+(?:\.\d+)?)\)")
+BEAT = re.compile(r"ModEvent OSV_(?:Beat|Back) \(([^,]+),\s*0(?:\.0+)?\)")
 
 
 TERMINAL_CHOICE = re.compile(r"^\W*(replay|play again|finish|finished|close|done|end|the end|leave)\W*$", re.IGNORECASE)
@@ -119,6 +121,10 @@ class SceneLog:
             self.overlay = False
             if self.current:
                 self.current["overlayHidden"] = True
+        elif self.current and (match := BEAT.search(line)):
+            prefix = self.current["version"] + ":"
+            if match[1].startswith(prefix):
+                self.current["beat"] = match[1][len(prefix):]
         elif match := RUN.search(line):
             try:
                 identity = json.loads(match[2])
@@ -665,7 +671,8 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
         (pick with vn_pick index=N); until=end advances to the story's end beat (it still stops at a choice,
         since only a pick can go on: stopped=choice); until=beat:<id> stops once that beat is showing.
         read=true returns `lines` [{beat, speaker, text}] for every distinct line shown (read=false: only the
-        count). beats=false skips the beat lookup (OSVCall vn-state per new line; 3 failures turn it off).
+        count). Beat IDs come from the overlay or the current run in OStimVN.log, with OSVCall vn-state as a
+        fallback. beats=false skips lookup unless stopping at a specific beat.
         A lone Replay at the story's end stops with end:true, the Replay choice in `choices` and the panel still
         open (vn_pick index=1 replays; vn_next finish=true closes it). Otherwise at the end it returns `endBeat` and `cleanEnd`: panelClosed, menusClosed, threadEnded (OSVCall playing
         empty), actorsReleased (holds left by actor_relocate hold / osv_setup are released now, listed in
@@ -684,8 +691,11 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
         use_beats = beats or target is not None
         began = time.monotonic()
         deadline = began + timeout_s
-        lines, count, steps, idle, beat_failures = [], 0, 0, 0, 0
+        lines, count, steps, idle = [], 0, 0, 0
         last_key = story = beat = None
+        beat_failure = None
+        log = getattr(manager.host, "ostim_log_path", None) or manager.config.get("ostimLog")
+        tracker, offset, file_id = SceneLog(), 0, None
         opened = False
         out = {"ok": True, "until": until}
 
@@ -700,6 +710,28 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                 out["lines"] = lines
             return out
 
+        def logged_beat():
+            nonlocal tracker, offset, file_id
+            if log:
+                try:
+                    with Path(log).open("rb") as handle:
+                        info = os.fstat(handle.fileno())
+                        identity = (info.st_dev, info.st_ino)
+                        if identity != file_id or info.st_size < offset:
+                            tracker, offset, file_id = SceneLog(), 0, identity
+                        handle.seek(offset)
+                        for raw in handle:
+                            if not raw.endswith(b"\n"):
+                                break
+                            tracker.feed(raw.decode("utf-8", errors="replace"), offset)
+                            offset += len(raw)
+                except OSError:
+                    return None
+                current = tracker.current
+                if current and tracker.overlay and not current.get("threadEnded") and current.get("beat"):
+                    return current
+            return None
+
         while True:
             shown = await overlay_call(native, wait_s if not opened else 1.5, action="read")
             if shown.get("reason") == "game-menu-open":
@@ -710,21 +742,35 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                 cleaned = await clean_end_checks(release_held=release_held)
                 return json.dumps(finish("panel-closed", endBeat=beat, cleanEnd=cleaned))
             opened = True
-            key = (shown.get("speaker") or "", shown.get("line") or "")
-            if key != last_key:
+            moving = shown.get("busy") or shown.get("reason") == "director-busy"
+            if use_beats and not moving:
+                if shown.get("beatId"):
+                    story, beat = shown.get("storyId"), shown["beatId"]
+                elif current := logged_beat():
+                    story, beat = current["story"], current["beat"]
+                elif not beat_failure:
+                    try:
+                        state = json.loads(await vn_command("vn-state", 3, wait_s=0))
+                    except (GameError, TimeoutError) as error:
+                        state = {"reason": str(error)}
+                    details = state.get("state") or {}
+                    if state.get("ok") and details.get("beatId"):
+                        story, beat = details.get("storyId"), details["beatId"]
+                    else:
+                        story = beat = None
+                        beat_failure = state.get("reason") or "no-beat-id"
+                else:
+                    story = beat = None
+                if target is not None and beat is None:
+                    return json.dumps(finish("beat-unavailable", ok=False, reason=beat_failure))
+            key = (shown.get("speaker") or "", shown.get("line") or "", beat)
+            if not moving and key != last_key:
                 last_key = key
                 idle = 0
-                if use_beats and beat_failures < 3:
-                    state = json.loads(await vn_command("vn-state", 3, wait_s=0))
-                    if state.get("ok") and isinstance(state.get("state"), dict):
-                        story = state["state"].get("storyId") or story
-                        beat = state["state"].get("beatId") or beat
-                    else:
-                        beat_failures += 1
                 count += 1
                 if read and (key[0] or key[1]):
                     lines.append({"beat": beat, "speaker": key[0], "text": key[1]})
-            if target is not None and beat == target:
+            if not moving and target is not None and beat == target:
                 return json.dumps(finish("beat", reached=target))
             options = entry_choices(shown)
             if options and all(TERMINAL_CHOICE.match(o["text"] or "") for o in options):
@@ -757,7 +803,7 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
             pressed = await overlay_forward(native)
             if pressed.get("ok"):
                 steps += 1
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(0.25 if use_beats else 0.1)
             elif pressed.get("reason") == "game-menu-open":
                 return json.dumps(finish("menu-open", ok=False, hint="a game menu or message box covers the panel"))
             else:

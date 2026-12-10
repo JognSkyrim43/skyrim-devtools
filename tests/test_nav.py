@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from skyrim_devtools.use import combat, flows, places, player_mode
-from support import Base
+from support import Base, NPC
 
 
 class Doors(unittest.TestCase):
@@ -132,6 +132,46 @@ class TravelNoSilentReload(Base):
         self.assertEqual(reply["reason"], "save-reloaded")
         self.assertEqual(reply["loadEpochAfter"], reply["loadEpochBefore"] + 1)
         self.assertIn("player dies", reply["hint"])
+
+
+class TravelToInteriorNpc(Base):
+    async def test_enters_cell_before_reading_actual_position_and_rejects_lower_floor(self):
+        cell = {**NPC["cell"], "interior": True}
+        npc = {**NPC, "cell": cell, "pos": [405, 600, 280]}
+        self.methods("World.findActors", "Ref.get", "Player.teleport", "Player.state", "Nav.plan", "Dialogue.state")
+        self.socket.results.update({
+            "Ref.get": {**npc, "pos": [0, 0, 0], "loaded": False},
+            "Player.state": {"cell": {"formID": "00000AAA"}, "pos": [0, 0, 0]},
+            "Dialogue.state": {"open": False},
+        })
+
+        async def enter(native, manager, destination, timeout_s):
+            self.assertEqual(destination, cell)
+            self.socket.results["Ref.get"] = npc
+            self.socket.results["Player.state"] = {"cell": cell, "pos": [800, 600, 280]}
+            return {"ok": True}
+
+        send = self.socket.send
+
+        async def respond(raw):
+            request = json.loads(raw)
+            params = request.get("params", {})
+            if request["method"] == "Nav.plan":
+                self.assertEqual(params["from"], npc["pos"])
+                first = not self.called("Nav.plan")
+                self.socket.results["Nav.plan"] = {"complete": True, "goalOnMesh": True, "length": 150,
+                    "goalLevelZ": 35 if first else 280, "points": [[params["x"], params["y"], params["z"]]]}
+            if request["method"] == "Player.teleport":
+                self.socket.results["Player.state"] = {"cell": cell, "pos": [params["x"], params["y"], params["z"]]}
+            await send(raw)
+
+        self.socket.send = respond
+        with patch.object(flows, "enter_cell", enter):
+            result = await self.tool("travel_to_npc", npc=NPC["refID"], mode="teleport", offset=400)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(self.called("Nav.plan")), 2)
+        self.assertEqual([params["z"] for params in self.called("Player.teleport")], [300])
+        self.assertLess(result["distance"], 160)
 
 
 class WalkToMarker(Base):

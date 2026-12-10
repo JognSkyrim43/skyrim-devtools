@@ -449,8 +449,8 @@ def build_server(manager, recorder=None, board=None):
     @mcp.tool()
     async def game_focus(timeout_s: float = 2) -> str:
         """Bring windowed Skyrim forward from the game PC. Check foreground=true before sending input.
-        The reply includes the actual foreground title and PID. The host may minimize the blocking window
-        as a fallback. No keys are injected. Headless and unresponsive windows are left alone."""
+        The reply includes the actual foreground title and PID. The host can click an exposed game client
+        area or minimize a blocking window. No keys are injected. Headless and unresponsive windows are left alone."""
         if not manager.alive:
             raise GameError(f"no game is running (phase: {manager.phase}); call game_start first")
         if manager.mode == "headless":
@@ -924,8 +924,8 @@ def build_server(manager, recorder=None, board=None):
     async def travel_to_npc(npc: str, timeout_s: float = 60, mode: str = "walk", offset: float = 200,
                             close_greeting: bool = True) -> str:
         """Developer shortcut: resolve an NPC by name or placed hex reference (any cell, loaded or not) and go to
-        them. mode walk walks within conversation range through load doors; mode teleport jumps next to them,
-        then steps back `offset` units (0-1000) and faces them, so you do not land inside the NPC. A greeting the
+        them. mode walk walks within conversation range through load doors. mode teleport faces the NPC from
+        up to `offset` units away (0-1000, capped at 150 indoors). A greeting the
         NPC forces on arrival is closed (close_greeting=false keeps it open). Never starts a conversation itself:
         use talk_to for that. In blind play, follow a tracked marker or ask through an offered dialogue topic."""
         if not 1 <= timeout_s <= 180:
@@ -938,7 +938,8 @@ def build_server(manager, recorder=None, board=None):
         if mode == "teleport":
             trip = await flows.teleport_near_resolved(native, manager, target, offset, timeout_s, close_greeting)
         else:
-            trip = await flows.walk_to_goal(native, manager, {"refID": target["refID"], "radius": max(150, offset)},
+            radius = 150 if (target.get("cell") or {}).get("interior") else max(150, offset)
+            trip = await flows.walk_to_goal(native, manager, {"refID": target["refID"], "radius": radius},
                                             timeout_s)
             if not trip.get("ok"):
                 trip["hint"] = "the walk failed; mode=teleport goes there directly"
@@ -1931,7 +1932,7 @@ def build_server(manager, recorder=None, board=None):
                                              if event["type"] == "menuOpenClose"), None)
         return dumps(result)
 
-    async def take_screenshot(max_width, format, quality, include_ui, overlay_text, window):
+    async def take_screenshot(max_width, format, quality, include_ui, overlay_text, window, crop=None):
         overlay = await perception.vn_overlay_text(manager) if (overlay_text or window is None) else None
         panel_open = bool(overlay and overlay.get("open"))
         use_window = panel_open if window is None else window
@@ -1939,9 +1940,12 @@ def build_server(manager, recorder=None, board=None):
         if use_window and include_ui is not False:
             from .spellcast import ensure_foreground
             fg = await ensure_foreground(manager, focus=True)
-            data, why = await winshot.capture_window(max_width or 1024) if (fg["foreground"] or fg["headless"]) else (None, "window-not-foreground")
+            options = {"crop": crop} if crop is not None else {}
+            data, why = await winshot.capture_window(max_width or 1024, **options) if (fg["foreground"] or fg["headless"]) else (None, "window-not-foreground")
             if data:
                 meta = {"source": "window", "format": "png"}
+                if crop is not None:
+                    meta["crop"] = crop
                 if overlay is not None:
                     meta["vnOverlay"] = overlay
                 if panel_open:
@@ -1949,7 +1953,7 @@ def build_server(manager, recorder=None, board=None):
                 board.observe_screenshot(meta)
                 return [Image(data=data, format="png"), dumps(meta)]
             fallback = why
-        result = await native("Screen.capture", maxWidth=max_width, format=format, quality=quality, includeUI=include_ui)
+        result = await native("Screen.capture", maxWidth=max_width, format=format, quality=quality, includeUI=include_ui, crop=crop)
         parts = image_parts(result)
         if parts is None:
             return [dumps(result)]
@@ -1966,7 +1970,7 @@ def build_server(manager, recorder=None, board=None):
     @mcp.tool()
     async def screenshot(max_width: int | None = None, format: str | None = None, quality: int | None = None,
                          include_ui: bool | None = None, overlay_text: bool = True,
-                         window: bool | None = None) -> list:
+                         window: bool | None = None, crop: dict[str, float] | None = None, zoom: float = 1) -> list:
         """Capture the game's rendered frame as an image (Screen.capture); works headless. max_width
         (default 1024, never upscales), format png or jpeg, quality 1-100 for jpeg, include_ui false hides
         menus and the HUD for the shot. The plugin's frame does not contain web overlays (OStim VN's dialogue
@@ -1974,8 +1978,18 @@ def build_server(manager, recorder=None, board=None):
         auto; window=true always, window=false never) and shows the panel, the portraits and the HUD toasts;
         that needs the window visible and in front (it is focused first; a minimised or hidden window falls back
         to the plugin frame with a note). With overlay_text=true the reply also carries `vnOverlay`: the
-        panel's speaker, line and choices as text. pc.py --out-dir DIR saves the image in DIR as always."""
-        return await take_screenshot(max_width, format, quality, include_ui, overlay_text, window)
+        panel's speaker, line and choices as text. crop={x,y,w,h} selects fractions of the frame from the
+        top left. zoom (1-30) crops in around the center of that area or of the full frame."""
+        if not 1 <= zoom <= 30:
+            raise GameError("screenshot zoom must be 1 to 30")
+        if crop is not None or zoom > 1:
+            if crop is not None and set(crop) != {"x", "y", "w", "h"}:
+                raise GameError("crop requires x, y, w and h")
+            x, y, w, h = (crop[k] for k in ("x", "y", "w", "h")) if crop else (0, 0, 1, 1)
+            if not (0 <= x < 1 and 0 <= y < 1 and 0 < w <= 1 - x and 0 < h <= 1 - y):
+                raise GameError("crop must be a nonempty rectangle inside the frame (fractions 0-1)")
+            crop = {"x": x + (w - w / zoom) / 2, "y": y + (h - h / zoom) / 2, "w": w / zoom, "h": h / zoom}
+        return await take_screenshot(max_width, format, quality, include_ui, overlay_text, window, crop)
 
     @mcp.tool()
     async def vn_screenshot(max_width: int | None = None) -> list:
@@ -2132,15 +2146,75 @@ def build_server(manager, recorder=None, board=None):
     @mcp.tool()
     async def camera_set(mode: str | None = None, yaw_deg: float | None = None, pitch_deg: float | None = None,
                          zoom: float | None = None, fov: float | None = None) -> str:
-        """Switch the camera to mode first/third, set the view yaw/pitch in degrees (turns the player;
-        pitch + is down), third-person zoom 0 (close) to 1 (far), or world FOV 20-150."""
+        """Switch to mode first/third, set view yaw/pitch in degrees (positive pitch looks down),
+        use third-person zoom 0 (close) to 1 (far), or set world FOV 5-150."""
         return dumps(await native("Camera.set", mode=mode, yawDeg=yaw_deg, pitchDeg=pitch_deg, zoom=zoom, fov=fov))
 
     @mcp.tool()
     async def camera_look_at(ref_id: str | None = None, x: float | None = None, y: float | None = None,
-                             z: float | None = None) -> str:
-        """Aim the player's view at a reference (refID hex, e.g. from a state tool) or a world point x,y,z."""
-        return dumps(await native("Camera.lookAt", refID=ref_id, x=x, y=y, z=z))
+                             z: float | None = None, node: str | None = None) -> str:
+        """Aim at a world point or a reference. Actors default to the head. Pick head, chest, pelvis, or
+        an exact skeleton node name. Like camera_set, positive pitch looks down."""
+        return dumps(await native("Camera.lookAt", refID=ref_id, x=x, y=y, z=z, node=node))
+
+    camera_lock = asyncio.Lock()
+    cinematic_restore = None
+
+    @mcp.tool()
+    async def camera_orbit(ref_id: str, node: str = "pelvis", distance: float = 120, yaw: float = 0,
+                           pitch: float = 10, fov: float | None = None) -> str:
+        """Follow a loaded actor node with a level free camera, including during an OStim VN scene.
+        Yaw 0 is in front of the actor, 90 is to the actor's right. Positive pitch looks down.
+        Set distance in game units. Call camera_restore to return control to the prior camera."""
+        nonlocal cinematic_restore
+        async with camera_lock:
+            epoch = (await native("Events.snapshot")).get("loadEpoch")
+            session = manager.session_id
+            current = await native("Camera.state")
+            if not current.get("orbit"):
+                cinematic_restore = None
+                active = await native("Camera.cinematic", action="active", loadEpoch=epoch)
+                if active.get("value"):
+                    watched = await native("Camera.cinematic", action="watched", loadEpoch=epoch)
+                    cinematic_restore = (session, epoch, watched.get("value"))
+            return dumps(await native("Camera.orbit", refID=ref_id, node=node, distance=distance, yawDeg=yaw,
+                                      pitchDeg=pitch, fov=fov, loadEpoch=epoch, retry_on_disconnect=False))
+
+    @mcp.tool()
+    async def camera_restore() -> str:
+        """End camera_orbit and return control to the previous camera. If Cinematic OStim Camera was
+        filming, ask it to resume filming. Reports whether the cinematic camera resumed."""
+        nonlocal cinematic_restore
+        async with camera_lock:
+            epoch = (await native("Events.snapshot")).get("loadEpoch")
+            result = await native("Camera.restore", loadEpoch=epoch, retry_on_disconnect=False)
+            restore = cinematic_restore
+            cinematic_restore = None
+            if result.get("restored") and restore and restore[:2] == (manager.session_id, epoch):
+                watched = restore[2]
+                action = "toggleWatch" if type(watched) is int and watched >= 0 else "resume"
+                active = await native("Camera.cinematic", action="active", loadEpoch=epoch)
+                if not active.get("value"):
+                    await native("Camera.cinematic", action=action, loadEpoch=epoch, retry_on_disconnect=False)
+                    for _ in range(10):
+                        await asyncio.sleep(0.1)
+                        active = await native("Camera.cinematic", action="active", loadEpoch=epoch)
+                        if active.get("value"):
+                            break
+                result["cinematicResumed"] = active.get("value") is True
+                if result["cinematicResumed"] and action == "toggleWatch":
+                    current = await native("Camera.cinematic", action="watched", loadEpoch=epoch)
+                    result["cinematicResumed"] = current.get("value") == watched
+                    result["watchedThread"] = current.get("value")
+            return dumps(result)
+
+    @mcp.tool()
+    async def mcm_get(mod: str | None = None, setting: str | None = None) -> str:
+        """Read live values from SkyUI MCM scripts. Omit mod to list menus, or omit setting to list
+        readable field names and backing script properties. Use a menu name or its script class.
+        Example OStim fields are Main.OStimIntendedSexOnly, DefaultStrapOn and PlayerStrapOn.
+        Reads stored fields, linked global values and the two OStim equipment labels."""
+        return dumps(await native("MCM.get", mod=mod, setting=setting))
 
     @mcp.tool()
     async def nav_nearby(radius: float = 3000, kind: str = "any", limit: int = 30) -> str:
