@@ -50,7 +50,9 @@ class FakeWin32:
 
     def show_async(self, hwnd, command):
         self.calls.append(("show", command))
-        if command == focus.SW_RESTORE:
+        if command == focus.SW_MINIMIZE:
+            self.iconic = True
+        elif command == focus.SW_RESTORE:
             self.iconic = False
             if self.accepts_restore and hwnd == GAME:
                 self.front = GAME
@@ -78,7 +80,8 @@ class FocusTests(unittest.TestCase):
         self.assertTrue(state["ok"])
         self.assertEqual(state["method"], "attach-input")
         self.assertEqual(state["where"], "host")
-        self.assertEqual(api.calls, [("attach", 80, True), ("set_foreground", GAME, True), ("attach", 80, False)])
+        self.assertEqual(api.calls, [("set_foreground", GAME, False), ("attach", 80, True),
+                                     ("set_foreground", GAME, True), ("attach", 80, False)])
         self.assertFalse(api.attached)
 
     def test_does_nothing_when_the_game_already_has_the_foreground(self):
@@ -107,9 +110,11 @@ class Win:
 
     def __init__(self, yields_when_minimized=True, image="pickerhost.exe"):
         self.table = {GAME: (GAME, 7, 70, "Skyrim Special Edition", True, False),
-                      POPUP: (POPUP, 8, 80, "We've got an update for you", True, False)}
+                      POPUP: (POPUP, 8, 80, "We've got an update for you", True, False),
+                      400: (400, 9, 90, "Another app", True, False)}
         self.front, self.image = POPUP, image
-        self.yields, self.minimized, self.calls = yields_when_minimized, False, []
+        self.yields, self.minimized, self.calls = yields_when_minimized, set(), []
+        self.attached_to = 0
 
     def windows(self): return list(self.table.values())
 
@@ -121,19 +126,25 @@ class Win:
 
     def is_hung(self, h): return False
 
-    def is_iconic(self, h): return False
+    def is_iconic(self, h): return h in self.minimized
 
     def current_thread(self): return 1
 
-    def attach(self, a, b, on): return True
+    def attach(self, a, b, on):
+        self.attached_to = b if on else 0
+        return True
 
     def show_async(self, h, command):
         self.calls.append(("show", h, command))
-        if h == POPUP and command == focus.SW_MINIMIZE:
-            self.minimized = True
+        if command == focus.SW_MINIMIZE and (h != POPUP or self.yields):
+            self.minimized.add(h)
+            if h == POPUP:
+                self.front = 400
+        elif command == focus.SW_RESTORE:
+            self.minimized.discard(h)
 
     def set_foreground(self, h):
-        if h == GAME and self.minimized and self.yields:
+        if h == GAME and self.attached_to == 90:
             self.front = GAME
         return self.front == h
 
@@ -151,8 +162,9 @@ class FocusForeign(unittest.TestCase):
     def test_a_stubborn_window_is_named_in_the_hint_and_never_killed(self):
         result = focus.focus_window(Win(yields_when_minimized=False), sleep=lambda s: None)
         self.assertFalse(result["ok"])
+        self.assertFalse(result["foreground"])
         self.assertEqual(result["blockedBy"]["title"], "We've got an update for you")
-        self.assertIn("pickerhost.exe", result["hint"])
+        self.assertEqual(result["reason"], "foreground-denied")
         self.assertEqual(result["foregroundImage"], "pickerhost.exe")
 
 

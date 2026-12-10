@@ -59,6 +59,11 @@ async def open_menus(manager):
             and (m.get("name") in CLOSABLE_MENUS or m.get("name") == "MessageBoxMenu")]
 
 
+def is_ostim_scene_menu(name):
+    name = name.casefold()
+    return ("ostim" in name and "ostimnet" not in name) or "osv" in name
+
+
 async def running_story(manager):
     """What makes a save unsafe to load again: the OStim VN panel or an OStim / OStim VN menu (a running scene).
     Returns a list of short descriptions, empty when nothing is running."""
@@ -75,8 +80,7 @@ async def running_story(manager):
     except (GameError, TimeoutError):
         menus = []
     names = [m["name"] for m in menus if isinstance(m, dict) and m.get("open")
-             and re.search(r"ostim|osv", m.get("name", ""), re.IGNORECASE)
-             and not re.search(r"ostimnet", m.get("name", ""), re.IGNORECASE)]  # OStimNet keeps a HUD menu open
+             and is_ostim_scene_menu(m.get("name") or "")]  # OStimNet keeps a HUD menu open
     if names:
         found.append(f"an OStim scene is running ({', '.join(names)})")
     return found

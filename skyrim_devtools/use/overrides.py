@@ -40,25 +40,32 @@ class PlaytestOverrides:
         return (f"Playtest override restoration needs manual review. {recovery['reason']} "
                 f"After resolving the reported error, run {recovery['manualCommand']}")
 
+    def _pending_error(self):
+        return ("Playtest override restoration is pending. Close Skyrim and MO2 so the host can finish restoring "
+                f"the previous session, or run {self.manual_command} once both are closed. Retry game_start after OFF.")
+
     async def prepare(self, state):
         """Before a new launch, check the marker even when the new session opts out."""
         if self.hook is None:
             return
-        applied = await self._applied()
+        try:
+            applied = await self._applied()
+        except GameError as error:
+            raise GameError(f"{error} With Skyrim and MO2 closed, resolve the reported error and run "
+                            f"{self.manual_command} before retrying game_start.") from error
         if self.manual_recovery:
             if applied:
                 raise GameError(self._manual_error())
             self.manual_recovery = None
         if self.restoration and not self.restoration.done():
-            raise GameError("Playtest override restoration is pending. Close Skyrim and MO2 before trying again.")
+            raise GameError(self._pending_error())
         if applied:
             self.restore(state)
             await self.wait_for_attempt()
             if self.manual_recovery:
                 raise GameError(self._manual_error())
             if not self.restoration.done():
-                raise GameError(
-                    f"{state['playtestMode']}. Close Skyrim and MO2 to let restoration finish before starting again.")
+                raise GameError(f"{self._pending_error()} Last result: {state['playtestMode']}")
 
     @asynccontextmanager
     async def launch(self, state, enabled):

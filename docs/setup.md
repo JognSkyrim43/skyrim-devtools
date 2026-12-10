@@ -118,15 +118,23 @@ powershell -NoProfile -ExecutionPolicy RemoteSigned -File "$scratch/host.ps1" in
 ## Focus and hangs
 
 **Focus.** The plugin never activates the game window. `game_focus` and the capture task's re-focus run in a
-process outside the game: `skyrim_devtools/use/focus.py` (the MCP server starts it as a child with a timeout, so a
-window that stops answering cannot stall the server) and `Restore-GameFocus` in `host.ps1`. Windows only lets the
-foreground owner hand the foreground over, so the helper attaches its input queue to the current foreground
-thread for one `SetForegroundWindow` call (`AttachThreadInput`), and falls back to a minimise/restore cycle.
-No key is injected: a synthetic Alt press is also a press of whatever the mod under test binds to Alt. A window that
-is not responding is left alone (`reason: not-responding`). `game_focus` needs the MCP server on the game PC; with an
-SSH host it refuses. `Window.focus` in the plugin is read-only, and headless placement hands the foreground back
-from a short-lived worker thread, not from the UI task. Call `game_focus` once right after `game_start`, not in the
-middle of a scene.
+process outside the game. The local MCP server starts `skyrim_devtools/use/focus.py` with a timeout and passes its
+foreground permission to the helper when Windows allows it (`AllowSetForegroundWindow`). The helper tries direct
+activation, briefly attaches to the current foreground thread, then tries minimizing and restoring Skyrim.
+As a last resort it can minimize the application blocking Skyrim. The reply reports the actual foreground title
+and PID. Check `foreground=true` before sending input. An unresponsive game window is skipped with
+`reason=not-responding`. The helper sends no keys. `game_focus` requires the MCP server on the game PC.
+`Window.focus` in the plugin is read-only. The capture task uses `Restore-GameFocus` in `host.ps1`.
+
+**Restoring a playtest folder.** With Skyrim and MO2 closed, run the following from the repository root, substituting
+the backup and the specific folder it replaces. The mirror removes files absent from the backup.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\mirror-playtest-backup.ps1 -Source 'PATH_TO_BACKUP' -Destination 'PATH_TO_RESTORE'
+```
+
+The script returns `0` for robocopy results `0` through `7`. For `8` or higher it returns the original exit code
+and prints robocopy's diagnostics.
 
 **Hang evidence.** A hung main thread cannot say what it waits for; a dump of every thread can. Set
 `Thread Dump Hotkey = 17, 16, 123` (Ctrl+Shift+F12) in `CrashLogger.ini` (CrashLogger SSE AE VR; `Enable Thread

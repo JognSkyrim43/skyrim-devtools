@@ -1,6 +1,8 @@
 import json
 import unittest
 
+from mcp.server.fastmcp.exceptions import ToolError
+
 from support import Base
 
 
@@ -96,6 +98,19 @@ class MagelightFocusIsNotAMenu(VnAdvance):
 
 
 class VnTools(Base):
+
+    async def test_close_menu_routes_scene_ui_to_the_scene_tool(self):
+        self.methods("UI.closeMenu", "UI.listMenus", "VN.overlay")
+        self.socket.results["VN.overlay"] = {"ok": True, "open": True}
+        self.socket.results["UI.listMenus"] = [[]]
+        for name in ("OStim Menu", "OSVMenu", "MagelightFocus"):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ToolError, "ostim_end_thread"):
+                    await self.harness.text("close_menu", name=name)
+        self.assertEqual(self.called("UI.closeMenu"), [])
+        self.socket.results["UI.closeMenu"] = {"closed": True}
+        await self.harness.text("close_menu", name="Journal Menu")
+        self.assertEqual(self.called("UI.closeMenu"), [{"name": "Journal Menu", "wait": True}])
 
     async def test_vn_pick_by_index_resolves_text_and_duplicates(self):
         self.methods("VN.overlay")

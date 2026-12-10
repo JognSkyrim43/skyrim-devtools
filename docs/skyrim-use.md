@@ -35,6 +35,9 @@ server speaks plain stdio. When the client exits the server stops the game, so a
 * Do not close the socket without stopping through the host: the game exits on its own, and the host records
   that as `unrequested-exit`. `game_stop(grace_seconds=12)` closes open gameplay menus (quitting with the inventory open crashes the engine on one of its worker threads), asks the game to quit, kills it after the grace period, and reports `cleanExit` and `path` (`graceful`, `killed-after-Ns`, `closing-crashed`). When the game window is not responding (and the host is on this PC), `game_stop` first presses CrashLogger's thread-dump hotkey and copies the SKSE log folder to the run's `evidence/skse-stop/` folder (`hangEvidence` in the result); a crash or kill and a relaunch after one also copy the folder, so the next launch cannot overwrite the plugin logs. A crash comes with `crash.log`: the crash logger's exception and top frames by module and Address Library id.
 * `game_start` and `skyrim-devtools-smoke` refuse at once when the test account's Windows logon session is not active (for example disconnected because another account holds the console): a game started there has no display and hangs before the main menu, headless or windowed. Log that account on at the PC, then start again. A host script without the `logon` action is not checked.
+* With a local MO2 override hook configured, `game_start` checks the marker left by `playtest-mode.ps1 on` and
+  restores it before starting, including when `playtest_mode=false`. If recovery blocks launch, the error gives the
+  configured `off` command. Close Skyrim and MO2 before running it, then retry `game_start` after it reports OFF.
 * The engine sometimes dies about a second after launch (null call on its audio thread, before any plugin code runs; about 1 start in 15). `game_start` repeats such a start up to twice and lists the crashes under `startRetries`.
 
 ## Automatic playtesting with agents
@@ -440,3 +443,6 @@ game_stop {}                                     {"phase":"stopped","cleanExit":
 | `attend_lecture` | MG01's lecture in one call (stands at 000F9363, Lesser Ward in the left hand, faces Tolfdir, casts after "cast the ward", holds until "Excellent" / MG01 200) |
 | `combat_cast {hold_ms}` | up to 60000 ms (DLL API level 5) |
 | `wait_until_hour` / `wait_game_time` | the Wait menu is opened by key, then after focusing the window, then directly; the step reports `openedBy` or `tried` + hint |
+
+Use `ostim_end_thread` to stop a running OStim or OStim VN scene. `close_menu` is for Skyrim menus and redirects
+scene-menu requests to `ostim_end_thread`. If the VN panel still shows its final line, use `vn_next finish=true`.

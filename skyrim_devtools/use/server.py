@@ -448,30 +448,18 @@ def build_server(manager, recorder=None, board=None):
 
     @mcp.tool()
     async def game_focus(timeout_s: float = 2) -> str:
-        """Request the Skyrim window in the foreground from outside the game and verify its owner. Windows can refuse
-        the request. Returns ok, the foreground title and PID, and the Skyrim PID. Leaves a headless window in place.
-        The game never activates itself (that hung it twice), no key is injected, and a window that is not
-        answering is left alone (reason not-responding). Needs the MCP server on the game PC. Call it once after
-        game_start, not in the middle of a scene."""
+        """Bring windowed Skyrim forward from the game PC. Check foreground=true before sending input.
+        The reply includes the actual foreground title and PID. The host may minimize the blocking window
+        as a fallback. No keys are injected. Headless and unresponsive windows are left alone."""
         if not manager.alive:
             raise GameError(f"no game is running (phase: {manager.phase}); call game_start first")
         if manager.mode == "headless":
-            return dumps({"ok": False, "foreground": False, "headless": True, "where": "host"})
+            return dumps({"ok": False, "foreground": False, "headless": True, "where": "host", "reason": "headless"})
         if hasattr(manager.host, "ssh"):
             raise GameError("game_focus runs on the game PC: start the MCP server there, or bring the window forward by hand")
-        deadline = time.monotonic() + max(0.0, min(timeout_s, 5.0))
-        while True:
-            if (already := focus_status_now()) and already["ok"]:
-                return dumps(already)
-            state = await focus_game()
-            if state.get("reason") in ("focus-timeout", "focus-failed") and (already := focus_status_now()):
-                # the helper child was slow, but the window may have the foreground anyway (input works then)
-                if already["ok"]:
-                    return dumps({**already, "note": f"helper {state['reason']}; the window is in front"})
-                state = {**state, "foregroundTitle": already.get("foregroundTitle")}
-            if state["ok"] or state.get("reason") in ("not-responding", "no-window") or time.monotonic() >= deadline:
-                return dumps(state)
-            await asyncio.sleep(0.3)
+        if (already := focus_status_now()) and already["foreground"]:
+            return dumps(already)
+        return dumps(await focus_game(timeout=max(0.1, min(timeout_s, 5.0))))
 
     @mcp.tool()
     async def game_hang_dump() -> str:
@@ -749,7 +737,11 @@ def build_server(manager, recorder=None, board=None):
 
     @mcp.tool()
     async def close_menu(name: str) -> str:
-        """Close a menu by exact name and wait until it is closed."""
+        """Close a Skyrim menu by exact name and wait until it is closed. To stop an OStim or OStim VN scene,
+        call ostim_end_thread."""
+        if saves.is_ostim_scene_menu(name) or (
+                name.casefold() == "magelightfocus" and await saves.running_story(manager)):
+            raise GameError("Use ostim_end_thread to end an OStim or OStim VN scene before closing its menu.")
         return dumps(await manager.call("UI.closeMenu", name=name, wait=True))
 
     @mcp.tool()

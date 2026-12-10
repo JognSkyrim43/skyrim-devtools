@@ -10,6 +10,33 @@ from skyrim_devtools.use.overrides import PlaytestOverrides
 
 class PlaytestOverridesTests(unittest.IsolatedAsyncioTestCase):
 
+    async def test_existing_marker_with_busy_mo2_reports_the_off_command_before_launch(self):
+        steps = []
+        busy = True
+        marker = True
+
+        def hook(action):
+            nonlocal marker
+            steps.append(action)
+            if action == "status":
+                return True, "ON; switches" if marker else "OFF; switches"
+            if busy:
+                return False, "Skyrim or MO2 is running"
+            marker = False
+            return True, "Playtest mode OFF."
+
+        command = "powershell -File 'C:/playtest mode/playtest-mode.ps1' off"
+        overrides = PlaytestOverrides(hook, retry_delay=0.05, manual_command=command)
+        state = {}
+        with self.assertRaisesRegex(GameError, "Skyrim or MO2 is running") as caught:
+            await overrides.prepare(state)
+        self.assertIn(command, str(caught.exception))
+        self.assertEqual(steps, ["status", "off"])
+        busy = False
+        self.assertTrue(await overrides.settle(timeout=5))
+        await overrides.prepare(state)
+        self.assertFalse(marker)
+
     async def test_cancellation_waits_for_the_enable_worker_before_rollback(self):
         on_started = threading.Event()
         finish_on = threading.Event()

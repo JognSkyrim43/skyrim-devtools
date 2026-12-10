@@ -4,17 +4,18 @@ The game must never activate its own window: SetForegroundWindow called on the f
 activation messages inside the frame, and a hang followed within a second in two playtests. This module runs in
 the MCP process (or in a short-lived child of it) on the game PC and never touches the game's threads.
 
-Windows only lets the process that owns the foreground hand it over, so the helper attaches its input queue to
-the current foreground thread for the length of one SetForegroundWindow call (AttachThreadInput). No key is
-injected: a synthetic Alt press would also be a press of whatever the mod under test binds to Alt.
+Windows restricts foreground activation. The server can pass its permission to the helper, which can also
+attach briefly to the current foreground thread. Every attempt is checked against GetForegroundWindow.
 """
 
 import argparse
 import asyncio
 import contextlib
 import json
+import subprocess
 import sys
 import time
+from pathlib import Path
 
 GAME_IMAGE = "skyrimse.exe"
 SW_MINIMIZE = 6
@@ -43,6 +44,9 @@ class Win32:
         self.user32.IsIconic.argtypes = [wintypes.HWND]
         self.user32.IsHungAppWindow.argtypes = [wintypes.HWND]
         self.user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        self.user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+        self.user32.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+                                            wintypes.UINT, wintypes.UINT, wintypes.UINT]
         self.user32.BringWindowToTop.argtypes = [wintypes.HWND]
         self.user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
         self.user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
@@ -115,7 +119,14 @@ class Win32:
         return self.kernel32.GetCurrentThreadId()
 
     def attach(self, mine, other, on):
+        if on:
+            # A console-less Python worker may not have an input queue yet. PM_NOREMOVE leaves messages alone.
+            msg = self.wintypes.MSG()
+            self.user32.PeekMessageW(self.ctypes.byref(msg), None, 0, 0, 0)
         return bool(self.user32.AttachThreadInput(mine, other, on))
+
+    def allow_foreground(self, pid):
+        self.user32.AllowSetForegroundWindow(pid)
 
     def set_foreground(self, hwnd):
         ok = bool(self.user32.SetForegroundWindow(hwnd))
@@ -139,7 +150,8 @@ def find_game_window(api, pid=None):
 def _state(api, hwnd, **extra):
     owner, owner_pid, _, owner_title, _, _ = api.foreground()
     _, game_pid, *_ = api.describe(hwnd) if hwnd else (0, 0)
-    out = {"ok": bool(hwnd) and owner == hwnd, "foreground": bool(hwnd) and owner == hwnd,
+    foreground = bool(hwnd) and owner == hwnd
+    out = {"ok": foreground, "foreground": foreground,
            "foregroundPid": owner_pid, "foregroundTitle": owner_title, "gamePid": game_pid,
            "headless": False, "where": "host", **extra}
     if hwnd and owner != hwnd and owner_pid:
@@ -147,13 +159,24 @@ def _state(api, hwnd, **extra):
     return out
 
 
-def _settle(api, hwnd, seconds=0.4, sleep=time.sleep):
+def _wait_for(check, seconds, sleep):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        if api.foreground()[0] == hwnd:
+        if check():
             return True
         sleep(0.05)
-    return api.foreground()[0] == hwnd
+    return check()
+
+
+def _attach_and_activate(api, hwnd):
+    owner, _, theirs, _, _, _ = api.foreground()
+    mine = api.current_thread()
+    attached = bool(theirs) and theirs != mine and not api.is_hung(owner) and api.attach(mine, theirs, True)
+    try:
+        api.set_foreground(hwnd)
+    finally:
+        if attached:
+            api.attach(mine, theirs, False)
 
 
 def focus_window(api=None, pid=None, sleep=time.sleep):
@@ -168,46 +191,47 @@ def focus_window(api=None, pid=None, sleep=time.sleep):
         return {**_state(api, hwnd), "reason": "not-responding"}
     if api.foreground()[0] == hwnd:
         return {**_state(api, hwnd), "method": "already"}
+
+    def in_front():
+        return api.foreground()[0] == hwnd
+
     if api.is_iconic(hwnd):
         api.show_async(hwnd, SW_RESTORE)
-        sleep(0.1)
-    method = "attach-input"
-    current = api.foreground()
-    mine, theirs = api.current_thread(), current[2]
-    attached = bool(theirs) and theirs != mine and api.attach(mine, theirs, True)
-    try:
-        api.set_foreground(hwnd)
-    finally:
-        if attached:
-            api.attach(mine, theirs, False)
-    if not _settle(api, hwnd, sleep=sleep):
-        # last resort that needs no input at all: a minimise/restore cycle activates the restored window
-        method = "minimize-restore"
-        api.show_async(hwnd, SW_MINIMIZE)
-        sleep(0.25)
-        api.show_async(hwnd, SW_RESTORE)
-        sleep(0.25)
-        api.set_foreground(hwnd)
-        _settle(api, hwnd, sleep=sleep)
-    extra = {}
-    if api.foreground()[0] != hwnd:
-        # A foreign window (a Windows update popup, a toast host, an installer) still holds the foreground and
-        # refuses to hand it over. Minimise it (never close or kill it: it is the user's), then ask again.
-        owner, owner_pid, _, owner_title, _, _ = api.foreground()
-        image = api.image_name(owner_pid) if owner_pid else ""
-        extra["blockedBy"] = {"image": image, "title": owner_title, "pid": owner_pid}
-        if owner and image not in SHELL_IMAGES and not api.is_hung(owner):
-            api.show_async(owner, SW_MINIMIZE)
-            sleep(0.3)
-            api.set_foreground(hwnd)
-            if _settle(api, hwnd, sleep=sleep):
-                method = "minimized-foreign-window"
-                extra["minimized"] = extra["blockedBy"]
-        if api.foreground()[0] != hwnd:
-            extra["hint"] = (f"{image or 'a foreign process'} ({owner_title or 'no title'}, pid {owner_pid}) holds the "
-                             "foreground and would not give it up. Dismiss it by hand (a Windows update/notification "
-                             "popup), or Alt-Tab to Skyrim once; then call game_focus again.")
-    return {**_state(api, hwnd), "method": method, **extra}
+        _wait_for(lambda: not api.is_iconic(hwnd), 0.2, sleep)
+    api.set_foreground(hwnd)
+    if _wait_for(in_front, 0.15, sleep):
+        return {**_state(api, hwnd), "method": "set-foreground"}
+    _attach_and_activate(api, hwnd)
+    if _wait_for(in_front, 0.2, sleep):
+        return {**_state(api, hwnd), "method": "attach-input"}
+
+    api.show_async(hwnd, SW_MINIMIZE)
+    _wait_for(lambda: api.is_iconic(hwnd), 0.2, sleep)
+    api.show_async(hwnd, SW_RESTORE)
+    _wait_for(lambda: not api.is_iconic(hwnd), 0.2, sleep)
+    if not in_front():
+        _attach_and_activate(api, hwnd)
+    if _wait_for(in_front, 0.2, sleep):
+        return {**_state(api, hwnd), "method": "minimize-restore"}
+
+    # Minimize the blocker once. Windows may give the foreground to a different app, so read its thread again.
+    owner, owner_pid, _, owner_title, _, _ = api.foreground()
+    image = api.image_name(owner_pid) if owner_pid else ""
+    extra = {"method": "minimize-restore"}
+    if owner and owner != hwnd and image not in SHELL_IMAGES and not api.is_hung(owner):
+        api.show_async(owner, SW_MINIMIZE)
+        if _wait_for(lambda: api.is_iconic(owner), 0.25, sleep):
+            extra["minimized"] = {"image": image, "title": owner_title, "pid": owner_pid}
+        if not in_front():
+            _attach_and_activate(api, hwnd)
+        _wait_for(in_front, 0.2, sleep)
+        extra["method"] = "minimized-foreign-window"
+    state = _state(api, hwnd, **extra)
+    if not state["foreground"]:
+        state.update(reason="foreground-denied", blockedBy={"image": state.get("foregroundImage", ""),
+                     "title": state["foregroundTitle"], "pid": state["foregroundPid"]},
+                     hint="Dismiss the foreground window or switch to Skyrim by hand, then call game_focus again.")
+    return state
 
 
 def focus_status_now(api=None, pid=None):
@@ -218,7 +242,10 @@ def focus_status_now(api=None, pid=None):
         hwnd = find_game_window(api, pid)
         if hwnd is None:
             return None
-        return {**_state(api, hwnd), **({"method": "already"} if api.foreground()[0] == hwnd else {})}
+        state = _state(api, hwnd)
+        if state["foreground"]:
+            state["method"] = "already"
+        return state
     except Exception:
         return None
 
@@ -226,29 +253,45 @@ def focus_status_now(api=None, pid=None):
 async def focus_game(pid=None, timeout=6.0):
     """focus_window in a child process: a window that stops answering can block the call, and a stuck child is
     killed instead of taking the MCP server down with it."""
-    command = [sys.executable, "-I", "-m", "skyrim_devtools.use.focus"]
+    # Run this checkout's file. On Windows the venv launcher may insert a second process, which would give
+    # AllowSetForegroundWindow and timeout cleanup the launcher's PID instead of the window worker's PID.
+    windows = sys.platform == "win32"
+    python = sys._base_executable if windows else sys.executable
+    command = [python, "-I", str(Path(__file__).resolve()), "--wait-for-parent"]
     if pid is not None:
         command += ["--pid", str(pid)]
     child = await asyncio.create_subprocess_exec(
-        *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        *command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        creationflags=subprocess.CREATE_NO_WINDOW if windows else 0)
     try:
-        out, err = await asyncio.wait_for(child.communicate(), timeout)
-    except asyncio.TimeoutError:
+        if windows:
+            Win32().allow_foreground(child.pid)
+        # Closing stdin releases the worker after the parent has tried to pass foreground rights to it.
+        out, err = await asyncio.wait_for(child.communicate(input=b""), timeout)
+    except (TimeoutError, asyncio.CancelledError) as error:
         with contextlib.suppress(ProcessLookupError):
             child.kill()
-        with contextlib.suppress(Exception):
-            await child.wait()
-        return {"ok": False, "foreground": False, "reason": "focus-timeout", "headless": False, "where": "host"}
-    if child.returncode != 0:
-        return {"ok": False, "foreground": False, "reason": "focus-failed", "headless": False, "where": "host",
-                "error": err.decode(errors="replace").strip()[-300:]}
-    return json.loads(out.decode())
+        await child.communicate()
+        if isinstance(error, asyncio.CancelledError):
+            raise
+        result = {"reason": "focus-timeout"}
+    else:
+        if child.returncode == 0:
+            return json.loads(out)
+        result = {"reason": "focus-failed", "error": err.decode(errors="replace").strip()[-300:]}
+    state = focus_status_now(pid=pid) or {"ok": False, "foreground": False, "headless": False, "where": "host"}
+    if state["foreground"]:
+        return {**state, "note": f"The helper reported {result['reason']}, but Skyrim is in the foreground."}
+    return {**state, **result}
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Bring the Skyrim window to the foreground without injecting keys")
     parser.add_argument("--pid", type=int)
+    parser.add_argument("--wait-for-parent", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.wait_for_parent:
+        sys.stdin.buffer.read()
     print(json.dumps(focus_window(pid=args.pid)))
 
 
