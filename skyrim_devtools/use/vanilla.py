@@ -41,6 +41,15 @@ async def resolve_containment(native, manager, state, options):
     return {**result, "ok": True}
 
 
+SETTLE_SECONDS = 2.5
+
+
+async def settle_before_teleport(applied):
+    # Forced stage fragments change NPC packages; a teleport right after can unload NPCs mid-path and crash.
+    if applied:
+        await asyncio.sleep(SETTLE_SECONDS)
+
+
 async def advance(native, manager, mode, quest, to):
     quest = quest.strip().upper()
     target = 200 if isinstance(to, str) and to.casefold() == "done" else to
@@ -93,6 +102,7 @@ async def advance(native, manager, mode, quest, to):
             if current["stage"] >= stage:
                 continue
         if stage == target:
+            await settle_before_teleport(applied)
             move = await native("World.centerOnCell", timeout=185, retry_on_disconnect=False, cell=cell)
             arrival = await flows.wait_for_arrival(manager, move.get("destination") or destination, cell, 60)
             if not arrival.get("ok"):
@@ -113,6 +123,7 @@ async def advance(native, manager, mode, quest, to):
     arrived = await flows.wait_for_arrival(manager, destination, cell, 0.5)
     if not arrived.get("ok"):
         # A real pickup can have advanced the final stage before the explicit stage call.
+        await settle_before_teleport(applied)
         move = await native("World.centerOnCell", timeout=185, retry_on_disconnect=False, cell=cell)
         arrived = await flows.wait_for_arrival(manager, move.get("destination") or destination, cell, 60)
     return {"ok": end["stage"] == target and arrived.get("ok", False), "quest": quest, "stage": end["stage"],
