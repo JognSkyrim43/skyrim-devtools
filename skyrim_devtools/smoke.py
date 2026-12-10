@@ -79,6 +79,10 @@ class WindowsHost:
         if type(self.local_port) is not int or not 1024 <= self.local_port <= 65535:
             raise ValueError("Local port must be between 1024 and 65535")
 
+    async def local_time(self):
+        script = "ConvertTo-Json -Compress -InputObject ([DateTimeOffset]::Now.ToString('o'))"
+        return await asyncio.wait_for(self._command_once("local time", script), timeout=8)
+
     async def command(self, action, session_id="", mode="", grace=None, force=False):
         if action not in {"start", "status", "stop", "evidence", "crashes", "health", "reset", "active", "idle", "logon"} or (session_id and not re.fullmatch("[a-f0-9]{32}", session_id)):
             raise ValueError("Invalid Windows session operation")

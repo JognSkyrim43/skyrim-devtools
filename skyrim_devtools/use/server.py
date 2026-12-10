@@ -5,6 +5,7 @@ import asyncio
 import base64
 from collections import Counter
 import contextlib
+from datetime import datetime
 import json
 import math
 import os
@@ -476,14 +477,18 @@ def build_server(manager, recorder=None, board=None):
     async def game_stop(grace_seconds: int = 12) -> str:
         """Close the game and release the connection. Always call this when finished. The game is asked to quit
         and killed if it has not exited after grace_seconds (1-120); `path` in the result says which way it
-        ended (graceful, killed-after-Ns, closing-crashed) and `crash` carries the crash log's top frames."""
+        ended (graceful, killed-after-Ns, closing-crashed) and `crash` carries the crash log's top frames.
+        With the MO2 playtest hook, plugin and load-order changes restored at shutdown are listed in playtestMode."""
         result = await manager.stop(grace=max(1, min(120, grace_seconds)))
         board.forget_native()
         mode_text = str(result.get("playtestMode") or "")
-        if "pending" in mode_text or "manual" in mode_text:
+        first_line = mode_text.split("\n", 1)[0]
+        if first_line.startswith(("Playtest override restoration pending", "Playtest override restoration needs manual")):
             result["warning"] = ("playtest mode is still ON (" + mode_text[:200] + "). Wait for MO2 to close and "
                                  "call game_stop again, or run playtest-mode.ps1 off; never start another session "
                                  "until it reports OFF")
+        elif "WARNING: Restoring profile snapshot" in mode_text:
+            result["warning"] = "Playtest mode reverted profile edits. See playtestMode for the file and plugin changes."
         return dumps(result)
 
     @mcp.tool()
@@ -491,11 +496,18 @@ def build_server(manager, recorder=None, board=None):
         """Phase (idle/starting/running/crashed/stopped/failed), session info and the crash reason if the game
         died (`crash.log` holds the crash logger's exception and top frames when one was written). Probes the live
         link, so it notices a crash that happened while you were idle. `daemon.stale` is true when this MCP
-        process started before its own source files were last changed: restart it to pick the changes up."""
+        process started before its own source files were last changed: restart it to pick the changes up.
+        hostLocalTime is the game host's ISO 8601 local wall-clock time with UTC offset, even while stopped."""
         status = await manager.status()
         if not manager.alive:
             board.forget_native()
         status["daemon"] = daemon_state()
+        host_time = getattr(manager.host, "local_time", None)
+        try:
+            status["hostLocalTime"] = await host_time() if host_time else datetime.now().astimezone().isoformat()
+        except (OSError, RuntimeError, TimeoutError) as error:
+            status["hostLocalTime"] = None
+            status["hostLocalTimeError"] = str(error) or "Host time query timed out"
         return dumps(status)
 
     wait_clock = playtest.game_clock(native, manager)

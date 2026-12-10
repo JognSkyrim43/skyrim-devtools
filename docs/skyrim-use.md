@@ -38,6 +38,9 @@ server speaks plain stdio. When the client exits the server stops the game, so a
 * With a local MO2 override hook configured, `game_start` checks the marker left by `playtest-mode.ps1 on` and
   restores it before starting, including when `playtest_mode=false`. If recovery blocks launch, the error gives the
   configured `off` command. Close Skyrim and MO2 before running it, then retry `game_start` after it reports OFF.
+  Make intended profile edits before the hook takes its snapshot. If teardown restores changes to
+  `plugins.txt` or `loadorder.txt`, `game_stop` includes the file and changed entries under `playtestMode`.
+* Use `game_status.hostLocalTime` for playtest notes. It reports the host's wall-clock time and UTC offset.
 * The engine sometimes dies about a second after launch (null call on its audio thread, before any plugin code runs; about 1 start in 15). `game_start` repeats such a start up to twice and lists the crashes under `startRetries`.
 
 ## Automatic playtesting with agents
