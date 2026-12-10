@@ -62,13 +62,13 @@ def step_parser(op, version):
 
 
 async def drive_story(console_result, result, steps, until_beat, max_steps, timeout_s, choices=None,
-                      check_tutorial=None):
+                      check_tutorial=None, *, pause_on_fx=False):
     routed_choices = choices is not None
     picked = 0
     first_next = True
     if routed_choices:
         result["choicesUsed"] = 0
-    for iteration in range(len(steps) + (max_steps if until_beat or routed_choices else 0)):
+    for iteration in range(len(steps) + (max_steps if until_beat or routed_choices or pause_on_fx else 0)):
         automatic = iteration >= len(steps)
         if automatic and until_beat and result.get("beat") == until_beat:
             break
@@ -124,14 +124,23 @@ async def drive_story(console_result, result, steps, until_beat, max_steps, time
         if kind == "ended":
             result["ended"] = True
             break
+        if kind == "moved":
+            if result.get("beat") == until_beat:
+                return {**result, "stoppedAt": "beat"}
+            if pause_on_fx and result["beat"].startswith("fx_") and reply.get("from") != result["beat"]:
+                return {**result, "stoppedAt": "fx"}
+            if automatic and pause_on_fx and not routed_choices and result.get("choices"):
+                return {**result, "stoppedAt": "choice"}
         # Next reports the available choices when arriving through a scene transition
         # that only acknowledged the beat, or when resuming at a decision.
         if automatic and routed_choices and op == "next" and kind == "blocked" and reply.get("choices"):
             continue
+        if automatic and pause_on_fx and kind == "blocked" and reply.get("choices"):
+            return {**result, "stoppedAt": "choice"}
         if kind != "moved":
             return {**result, "ok": False, "reason": kind or reply.get("reason", "step-failed")}
     if until_beat and result.get("beat") != until_beat:
         return {**result, "ok": False, "reason": "beat-not-reached"}
-    if routed_choices and not until_beat and not result.get("ended"):
+    if (routed_choices or pause_on_fx) and not until_beat and not result.get("ended"):
         return {**result, "ok": False, "reason": "step-limit"}
     return result

@@ -1032,16 +1032,69 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                         pass
 
     @mcp.tool()
+    async def ostim_start_scene(actors: list[str], sceneId: str) -> str:
+        """Start an exact OStim Standalone scene with loaded placed actor refs in scene order.
+        Use 'player' or hex ref IDs. Returns the thread ID and verifies the scene OStim actually
+        started. Requires OStim Standalone and the updated DLL. Use ostim_stop_scene to end it."""
+        if not 1 <= len(actors) <= 10 or not 1 <= len(sceneId) <= 128 or not sceneId.strip() or "\0" in sceneId:
+            raise GameError("Give 1 to 10 actor refs and an exact OStim scene ID")
+        refs = ["14" if ref.casefold() == "player" else ref for ref in actors]
+        if any(not re.fullmatch(r"(?:0[xX])?[0-9A-Fa-f]{1,8}", ref) for ref in refs):
+            raise GameError("actors takes player or placed hex reference IDs")
+        async with story_actions:
+            epoch = (await native("Events.snapshot")).get("loadEpoch")
+            result = {"ok": False, "sceneId": sceneId, "actors": actors}
+            count = (await native("OStim.sceneActorCount", sceneId=sceneId, loadEpoch=epoch,
+                                  retry_on_disconnect=False)).get("value")
+            if count == 0:
+                return json.dumps({**result, "reason": "scene-not-found"})
+            if type(count) is not int:
+                raise GameError("OStim metadata did not return the scene's actor count")
+            if count != len(refs):
+                return json.dumps({**result, "reason": "wrong-actor-count", "expectedActors": count})
+            started = await native("OStim.startScene", actors=refs, sceneId=sceneId, loadEpoch=epoch,
+                                   retry_on_disconnect=False)
+            thread = started.get("value")
+            if type(thread) is not int or thread < 0:
+                return json.dumps({**result, "reason": "scene-start-refused"})
+            result["threadId"] = thread
+            deadline = time.monotonic() + 10
+            while True:
+                current = (await native("OStim.thread", action="scene", threadId=thread, loadEpoch=epoch,
+                                        retry_on_disconnect=False)).get("value")
+                if current:
+                    result["actualSceneId"] = current
+                    if current.casefold() == sceneId.casefold():
+                        return json.dumps({**result, "ok": True})
+                if time.monotonic() >= deadline:
+                    return json.dumps({**result, "reason": "scene-start-not-confirmed"})
+                await asyncio.sleep(0.25)
+
+    @mcp.tool()
+    async def ostim_stop_scene(thread_id: int) -> str:
+        """Request a faded stop for a thread from ostim_start_scene, including NPC-only threads."""
+        if not 0 <= thread_id < 2**31:
+            raise GameError("thread_id must be a nonnegative OStim thread ID")
+        async with story_actions:
+            epoch = (await native("Events.snapshot")).get("loadEpoch")
+            await native("OStim.thread", action="stop", threadId=thread_id, loadEpoch=epoch,
+                         retry_on_disconnect=False)
+            return json.dumps({"stopRequested": True, "threadId": thread_id})
+
+    @mcp.tool()
     async def osv_story(story: str | None = None, actor: str | None = None, steps: list[str] | None = None,
                         until_beat: str | None = None, max_steps: int = 40, timeout_s: float | None = None,
                         choices: list[int | str] | None = None, start_prompt: str | None = None,
-                        finish: bool = False, version: str | None = None, variant: str | None = None) -> str:
+                        finish: bool = False, version: str | None = None, variant: str | None = None,
+                        pause_on_fx: bool = False) -> str:
         """Start an OStim VN story or drive an active one. actor is an optional placed hex NPC ref.
         version is the exact script ID to start. variant is a suffix, e.g. story=example variant=f starts
         example-f. With story alone OStim VN can select a compatible version automatically.
         steps are explicit "next" or "choose <index>" operations. With choices, drive to the end
-        (or until_beat) using the supplied zero-based indexes in order. An empty list drives until
-        the first decision or the end. Without choices, until_beat repeats Next and stops at choices.
+        (or until_beat) using the supplied zero-based indexes in order. Without choices, until_beat
+        repeats Next and stops at choices. pause_on_fx drives to the next fx_ beat so you can take a
+        screenshot before advancing again. It also stops at a choice if no choices route was supplied.
+        steps=[] without a drive target reports whether a choice is showing.
         With no story argument it drives the story that is running; when none is, it returns at once with
         reason no-story-running. To wait for a dialogue-triggered story to become active, pass timeout_s
         (at most that long; default 60 when start_prompt is given) or start_prompt; when none starts
@@ -1068,6 +1121,7 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                                          int(index) >= 2**31 for index in choices):
                 raise GameError("choices takes up to 200 nonnegative indexes (numbers or strings)")
             choices = [int(index) for index in choices]
+        check_choice = steps == [] and choices is None and not until_beat and not pause_on_fx and not finish
         steps = [step.strip() for step in steps or []]
         if len(steps) > 200 or any(not story_driver.STEP.fullmatch(step) or
                                    step.startswith("choose ") and int(step.split()[1]) >= 2**31 for step in steps):
@@ -1154,9 +1208,21 @@ def register(mcp, manager, native, console_lock, wait_clock, relocate_actor, dis
                         await pending_hint(failed, time.monotonic() - began)
                     return json.dumps(failed)
                 state.update(story=playing.get("story") or playing["value"], version=playing["value"])
+            if check_choice:
+                panel = {}
+                if manager.has_method("VN.overlay"):
+                    with suppress(GameError):
+                        panel = await native("VN.overlay", action="read", retry_on_disconnect=False)
+                if shown := panel.get("choices"):
+                    return json.dumps({**state, "stoppedAt": "choice", "shownChoices": shown})
+                return json.dumps({**state, "ok": False,
+                                   "reason": "no-choice-showing" if panel.get("open") else "choice-state-unavailable",
+                                   "hint": "Use steps=['next'] for one beat, until_beat for a named beat, "
+                                           "or pause_on_fx for the next fx_ beat."})
             result = await story_driver.drive_story(partial(console_result, load_epoch=epoch), state, steps,
-                                                    until_beat, max_steps, timeout_s, choices, tutorial)
-            if finish and manager.has_method("VN.overlay"):
+                                                    until_beat, max_steps, timeout_s, choices, tutorial,
+                                                    pause_on_fx=pause_on_fx)
+            if finish and result.get("stoppedAt") != "fx" and manager.has_method("VN.overlay"):
                 with suppress(GameError):
                     panel = await native("VN.overlay", action="read", retry_on_disconnect=False)
                     shown = [{"index": i + 1, "text": c.get("text") if isinstance(c, dict) else c}

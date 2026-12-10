@@ -208,6 +208,28 @@ class PlaytestTools(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply["choicesUsed"], 0)
         self.assertEqual([step["op"] for step in reply["trail"]], ["next"])
 
+    async def test_pause_on_fx_waits_for_transition_and_sends_no_extra_next(self):
+        self.socket.results["Console.execute"] = [
+            {"lines": ["OSVCall: playing: 'example' (story 'example')"]},
+            {"lines": ["page: debug: next: example 'start' -> 'fx_light_off', moving",
+                       "ModEvent OSV_Beat (example:fx_light_off, 0)"]},
+        ]
+        reply = json.loads(await self.harness.text("osv_story", pause_on_fx=True, until_beat="later"))
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual((reply["stoppedAt"], reply["beat"]), ("fx", "fx_light_off"))
+        commands = [args["command"] for method, args in self.socket.calls if method == "Console.execute"]
+        self.assertEqual(commands, ["OSVCall playing", "OSVCall next"])
+
+    async def test_empty_story_steps_report_no_visible_choice_without_advancing(self):
+        self.methods("VN.overlay")
+        self.socket.results["Console.execute"] = {"lines": ["OSVCall: playing: 'example'"]}
+        self.socket.results["VN.overlay"] = {"open": True, "choices": []}
+        reply = json.loads(await self.harness.text("osv_story", steps=[]))
+        self.assertEqual(reply["reason"], "no-choice-showing")
+        self.assertEqual(reply["trail"], [])
+        commands = [args["command"] for method, args in self.socket.calls if method == "Console.execute"]
+        self.assertEqual(commands, ["OSVCall playing"])
+
 
 class PureHelpers(unittest.TestCase):
 
