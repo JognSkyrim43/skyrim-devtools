@@ -774,7 +774,7 @@ def build_server(manager, recorder=None, board=None):
         result = compact_travel_output({**result, "command": command}, verbose)
         if summary:
             return dumps({**result, "target": target, "lineCount": len(result["lines"]), "note": note})
-        lines = result["lines"] + ([note] if note else [])
+        lines = result["lines"] + ([result["warning"]] if result.get("warning") else []) + ([note] if note else [])
         if omitted := result.get("omittedLines"):
             lines = [f"({omitted} condition traces omitted; use verbose=true)", *lines]
         return "\n".join(lines) or "(no output)"
@@ -1032,7 +1032,9 @@ def build_server(manager, recorder=None, board=None):
         Heading is degrees clockwise relative to the actor. With snap=true, cast down from probe_up
         above the offset point to probe_down below it and set the object's lower bound clearance units
         above the first surface.
-        Lower probe_up to target the floor below a tabletop. Return the new refID and actual position."""
+        Lower probe_up to target the floor below a tabletop. For exact offsets on activators, use
+        snap=false. The tool sets the position if the engine placed it elsewhere and returns the new
+        refID, requested and actual positions, and whether they match."""
         if (form_id is None) == (editor_id is None):
             raise GameError("supply exactly one of form_id or editor_id")
         epoch = (await native("Events.snapshot")).get("loadEpoch")
@@ -2239,15 +2241,23 @@ def build_server(manager, recorder=None, board=None):
 
     @mcp.tool()
     async def camera_orbit(ref_id: str, node: str = "pelvis", distance: float = 120, yaw: float = 0,
-                           pitch: float = 10, fov: float | None = None, follow: bool = True) -> str:
+                           pitch: float = 10, fov: float | None = None, follow: bool = True,
+                           freeze: bool | None = None) -> str:
         """Follow a loaded actor node with a level free camera, including during an OStim VN scene.
-        Yaw 0 is in front of the actor, 90 is to the actor's right. Positive pitch looks down.
+        Yaw 0 is behind the actor and 180 is in front. Positive pitch looks down.
         Set distance in game units. Omit fov to keep the current lens. follow=false keeps the same
-        framing during equip/unequip comparisons. Call camera_restore to return camera control."""
+        framing during equip/unequip comparisons. freeze=true pauses the whole world while framing.
+        Omit freeze to keep the current orbit mode. Call camera_restore to return camera control and resume."""
+        return dumps(await orbit_camera(ref_id, node, distance, yaw, pitch, fov, follow, freeze))
+
+    async def orbit_camera(ref_id, node="pelvis", distance=120, yaw=0, pitch=10, fov=None, follow=True,
+                           freeze=None, expected=None):
         nonlocal cinematic_restore
         async with camera_lock:
             epoch = (await native("Events.snapshot")).get("loadEpoch")
             session = manager.session_id
+            if expected is not None and expected != (session, epoch):
+                raise GameError("The game or save changed before the pose could be frozen")
             current = await native("Camera.state")
             if cinematic_restore and cinematic_restore[:2] != (session, epoch):
                 cinematic_restore = None
@@ -2262,7 +2272,7 @@ def build_server(manager, recorder=None, board=None):
             try:
                 result = await native("Camera.orbit", refID=ref_id, node=node, distance=distance, yawDeg=yaw,
                                       pitchDeg=pitch, fov=fov, follow=False if not follow else None,
-                                      loadEpoch=epoch, retry_on_disconnect=False)
+                                      freeze=freeze, loadEpoch=epoch, retry_on_disconnect=False)
             except (GameError, TimeoutError):
                 if cinematic_restore and cinematic_restore[:2] == (manager.session_id, epoch):
                     with contextlib.suppress(GameError, TimeoutError):
@@ -2270,7 +2280,7 @@ def build_server(manager, recorder=None, board=None):
                                 await resume_cinematic(epoch, cinematic_restore[2]))["cinematicResumed"]:
                             cinematic_restore = None
                 raise
-            return dumps(result)
+            return result
 
     @mcp.tool()
     async def camera_restore() -> str:
@@ -2478,6 +2488,25 @@ def build_server(manager, recorder=None, board=None):
             svg = local.with_suffix(".svg")
             svg.write_text(trajectory.plot_svg(samples, title=match["name"]), encoding="utf-8")
             result["plot"] = str(svg)
+        return dumps(result)
+
+    @mcp.tool()
+    async def pose_actor(ref: str, event: str, freeze: bool = False, settle_s: float = 0.5) -> str:
+        """Play a named idle animation graph event on a loaded actor. Use player or a hex ref ID.
+        Choose a looping idle for a sustained pose, and send IdleForceDefaultState to release it.
+        freeze=true waits settle_s seconds, then opens a frozen orbit for inspection. This pauses the
+        whole world. Use camera_restore to resume, then send the release event. The player needs third person."""
+        if not 0 <= settle_s <= 10:
+            raise GameError("settle_s must be between 0 and 10 seconds")
+        ref_id = "14" if ref.casefold() == "player" else ref
+        session = manager.session_id
+        epoch = (await native("Events.snapshot")).get("loadEpoch")
+        result = await native("Actor.pose", refID=ref_id, event=event, loadEpoch=epoch, retry_on_disconnect=False)
+        if not result["ok"]:
+            result["hint"] = "The actor's graph rejected the event. Check its name and installed behaviors."
+        elif freeze:
+            await asyncio.sleep(settle_s)
+            result["camera"] = await orbit_camera(ref_id, freeze=True, yaw=180, expected=(session, epoch))
         return dumps(result)
 
     @mcp.tool()

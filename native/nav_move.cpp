@@ -313,6 +313,7 @@ namespace
         bool follow = true;
         RE::NiPoint3 aimPoint;
         double bearing;
+        bool freeze;
     };
     std::optional<Orbit> orbit;
 
@@ -350,7 +351,11 @@ namespace
     bool RestoreOrbit(RE::PlayerCamera& camera)
     {
         auto frame = std::exchange(orbit, std::nullopt);
-        if (!frame || frame->epoch != state::epoch) return false;
+        if (!frame) return false;
+        if (frame->epoch != state::epoch) {
+            if (frame->freeze && camera.IsInFreeCameraMode()) camera.ToggleFreeCameraMode(false);
+            return false;
+        }
         const bool owned = camera.IsInFreeCameraMode();
         if (owned) {
             if (frame->priorState == camera.currentState) {
@@ -428,7 +433,9 @@ namespace
         const auto& data = camera->GetRuntimeData2();
         out["worldFov"] = Round(data.worldFOV, 100.0);
         out["firstPersonFov"] = Round(data.firstPersonFOV, 100.0);
-        out["orbit"] = orbit && orbit->epoch == state::epoch && camera->IsInFreeCameraMode();
+        const bool orbitActive = orbit && orbit->epoch == state::epoch && camera->IsInFreeCameraMode();
+        out["orbit"] = orbitActive;
+        out["frozenOrbit"] = orbitActive && orbit->freeze;
         if (const auto third = ThirdPerson()) {
             out["zoom"] = Round(third->currentZoomOffset, 1000.0);
             out["targetZoom"] = Round(third->targetZoomOffset, 1000.0);
@@ -660,7 +667,7 @@ DEVTOOLS_MODULE(NavMove)
     }, main);
 
     Register("Camera.orbit", [](const Json& params) {
-        AllowOnly(params, { "refID", "node", "distance", "yawDeg", "pitchDeg", "fov", "follow", "loadEpoch" });
+        AllowOnly(params, { "refID", "node", "distance", "yawDeg", "pitchDeg", "fov", "follow", "freeze", "loadEpoch" });
         RequirePlayable(params);
         std::lock_guard lock(Lock());
         const auto camera = RE::PlayerCamera::GetSingleton();
@@ -680,16 +687,23 @@ DEVTOOLS_MODULE(NavMove)
             throw RpcError(code::invalidParams, "distance is 16-1500, pitchDeg is -85 to 85, yawDeg must be finite");
         }
         if (orbit && (!camera->IsInFreeCameraMode() || orbit->epoch != state::epoch)) RestoreOrbit(*camera);
+        const auto freeze = Optional<bool>(params, "freeze", orbit && orbit->freeze);
+        if (orbit && freeze != orbit->freeze) {
+            throw RpcError(code::busy, "Call camera_restore before changing freeze mode");
+        }
         if (!orbit) {
             auto prior = camera->currentState;
             if (!prior) throw RpcError(code::notReady, "No active camera state");
             const auto data = camera->GetRuntimeData2();
-            if (!camera->IsInFreeCameraMode()) camera->ToggleFreeCameraMode(false);
+            if (freeze && camera->IsInFreeCameraMode()) {
+                throw RpcError(code::busy, "Exit the current free camera before starting a frozen orbit");
+            }
+            if (!camera->IsInFreeCameraMode()) camera->ToggleFreeCameraMode(freeze);
             if (!camera->IsInFreeCameraMode()) throw RpcError(code::notReady, "The game did not enter free camera");
             const auto free = static_cast<RE::FreeCameraState*>(camera->currentState.get());
             orbit = Orbit{ actor->GetHandle(), name, distance, Rad(yaw), Rad(pitch), prior,
                 free->translation, free->rotation, data.worldFOV, state::epoch,
-                std::nullopt, follow, node->world.translate, actor->GetAngleZ() };
+                std::nullopt, follow, node->world.translate, actor->GetAngleZ(), freeze };
         }
         auto& frame = *orbit;
         frame.actor = actor->GetHandle();
@@ -707,7 +721,8 @@ DEVTOOLS_MODULE(NavMove)
             frame.lens = fov;
         }
         return Json{ { "ok", true }, { "node", name }, { "pos", Point(position) },
-            { "aimPoint", Point(frame.aimPoint) }, { "fov", camera->GetRuntimeData2().worldFOV }, { "following", follow } };
+            { "aimPoint", Point(frame.aimPoint) }, { "fov", camera->GetRuntimeData2().worldFOV },
+            { "following", follow }, { "frozen", frame.freeze } };
     }, main);
 
     Register("Camera.restore", [](const Json& params) {
