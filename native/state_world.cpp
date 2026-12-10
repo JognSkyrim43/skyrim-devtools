@@ -431,6 +431,25 @@ DEVTOOLS_MODULE(StateWorld)
         return out;
     }, { .thread = Thread::Main });
 
+    Register("Actor.pose", [](const Json& params) {
+        AllowOnly(params, { "refID", "event", "loadEpoch" });
+        RequirePlayable(params);
+        const auto actor = RequireRef(params, "refID")->As<RE::Actor>();
+        if (!actor || !actor->Is3DLoaded() || actor->IsDead() || actor->IsDisabled() || actor->IsDeleted()) {
+            throw RpcError(code::invalidParams, "Need a loaded, living actor reference");
+        }
+        const auto event = Require<std::string>(params, "event");
+        if (event.empty() || event.size() > 128 || event.find('\0') != std::string::npos) {
+            throw RpcError(code::invalidParams, "Give one animation graph event name");
+        }
+        const auto camera = RE::PlayerCamera::GetSingleton();
+        if (actor->IsPlayerRef() && camera && camera->IsInFirstPerson()) {
+            throw RpcError(code::notReady, "Switch to third person before playing a pose on the player");
+        }
+        const bool accepted = actor->NotifyAnimationGraph(RE::BSFixedString(event));
+        return Json{ { "ok", accepted }, { "refID", Hex(actor->GetFormID()) }, { "event", event } };
+    }, { .thread = Thread::Main });
+
     Register("Actor.moveTo", [](const Json& params) {
         AllowOnly(params, { "refID", "destinationID", "hold", "loadEpoch" });
         RequirePlayable(params);

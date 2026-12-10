@@ -5,6 +5,7 @@ import asyncio
 import base64
 from collections import Counter
 import contextlib
+from datetime import datetime
 import json
 import math
 import os
@@ -476,14 +477,18 @@ def build_server(manager, recorder=None, board=None):
     async def game_stop(grace_seconds: int = 12) -> str:
         """Close the game and release the connection. Always call this when finished. The game is asked to quit
         and killed if it has not exited after grace_seconds (1-120); `path` in the result says which way it
-        ended (graceful, killed-after-Ns, closing-crashed) and `crash` carries the crash log's top frames."""
+        ended (graceful, killed-after-Ns, closing-crashed) and `crash` carries the crash log's top frames.
+        With the MO2 playtest hook, plugin and load-order changes restored at shutdown are listed in playtestMode."""
         result = await manager.stop(grace=max(1, min(120, grace_seconds)))
         board.forget_native()
         mode_text = str(result.get("playtestMode") or "")
-        if "pending" in mode_text or "manual" in mode_text:
+        first_line = mode_text.split("\n", 1)[0]
+        if first_line.startswith(("Playtest override restoration pending", "Playtest override restoration needs manual")):
             result["warning"] = ("playtest mode is still ON (" + mode_text[:200] + "). Wait for MO2 to close and "
                                  "call game_stop again, or run playtest-mode.ps1 off; never start another session "
                                  "until it reports OFF")
+        elif "WARNING: Restoring profile snapshot" in mode_text:
+            result["warning"] = "Playtest mode reverted profile edits. See playtestMode for the file and plugin changes."
         return dumps(result)
 
     @mcp.tool()
@@ -491,11 +496,18 @@ def build_server(manager, recorder=None, board=None):
         """Phase (idle/starting/running/crashed/stopped/failed), session info and the crash reason if the game
         died (`crash.log` holds the crash logger's exception and top frames when one was written). Probes the live
         link, so it notices a crash that happened while you were idle. `daemon.stale` is true when this MCP
-        process started before its own source files were last changed: restart it to pick the changes up."""
+        process started before its own source files were last changed: restart it to pick the changes up.
+        hostLocalTime is the game host's ISO 8601 local wall-clock time with UTC offset, even while stopped."""
         status = await manager.status()
         if not manager.alive:
             board.forget_native()
         status["daemon"] = daemon_state()
+        host_time = getattr(manager.host, "local_time", None)
+        try:
+            status["hostLocalTime"] = await host_time() if host_time else datetime.now().astimezone().isoformat()
+        except (OSError, RuntimeError, TimeoutError) as error:
+            status["hostLocalTime"] = None
+            status["hostLocalTimeError"] = str(error) or "Host time query timed out"
         return dumps(status)
 
     wait_clock = playtest.game_clock(native, manager)
@@ -762,7 +774,7 @@ def build_server(manager, recorder=None, board=None):
         result = compact_travel_output({**result, "command": command}, verbose)
         if summary:
             return dumps({**result, "target": target, "lineCount": len(result["lines"]), "note": note})
-        lines = result["lines"] + ([note] if note else [])
+        lines = result["lines"] + ([result["warning"]] if result.get("warning") else []) + ([note] if note else [])
         if omitted := result.get("omittedLines"):
             lines = [f"({omitted} condition traces omitted; use verbose=true)", *lines]
         return "\n".join(lines) or "(no output)"
@@ -1020,7 +1032,9 @@ def build_server(manager, recorder=None, board=None):
         Heading is degrees clockwise relative to the actor. With snap=true, cast down from probe_up
         above the offset point to probe_down below it and set the object's lower bound clearance units
         above the first surface.
-        Lower probe_up to target the floor below a tabletop. Return the new refID and actual position."""
+        Lower probe_up to target the floor below a tabletop. For exact offsets on activators, use
+        snap=false. The tool sets the position if the engine placed it elsewhere and returns the new
+        refID, requested and actual positions, and whether they match."""
         if (form_id is None) == (editor_id is None):
             raise GameError("supply exactly one of form_id or editor_id")
         epoch = (await native("Events.snapshot")).get("loadEpoch")
@@ -2227,15 +2241,23 @@ def build_server(manager, recorder=None, board=None):
 
     @mcp.tool()
     async def camera_orbit(ref_id: str, node: str = "pelvis", distance: float = 120, yaw: float = 0,
-                           pitch: float = 10, fov: float | None = None, follow: bool = True) -> str:
+                           pitch: float = 10, fov: float | None = None, follow: bool = True,
+                           freeze: bool | None = None) -> str:
         """Follow a loaded actor node with a level free camera, including during an OStim VN scene.
-        Yaw 0 is in front of the actor, 90 is to the actor's right. Positive pitch looks down.
+        Yaw 0 is behind the actor and 180 is in front. Positive pitch looks down.
         Set distance in game units. Omit fov to keep the current lens. follow=false keeps the same
-        framing during equip/unequip comparisons. Call camera_restore to return camera control."""
+        framing during equip/unequip comparisons. freeze=true pauses the whole world while framing.
+        Omit freeze to keep the current orbit mode. Call camera_restore to return camera control and resume."""
+        return dumps(await orbit_camera(ref_id, node, distance, yaw, pitch, fov, follow, freeze))
+
+    async def orbit_camera(ref_id, node="pelvis", distance=120, yaw=0, pitch=10, fov=None, follow=True,
+                           freeze=None, expected=None):
         nonlocal cinematic_restore
         async with camera_lock:
             epoch = (await native("Events.snapshot")).get("loadEpoch")
             session = manager.session_id
+            if expected is not None and expected != (session, epoch):
+                raise GameError("The game or save changed before the pose could be frozen")
             current = await native("Camera.state")
             if cinematic_restore and cinematic_restore[:2] != (session, epoch):
                 cinematic_restore = None
@@ -2250,7 +2272,7 @@ def build_server(manager, recorder=None, board=None):
             try:
                 result = await native("Camera.orbit", refID=ref_id, node=node, distance=distance, yawDeg=yaw,
                                       pitchDeg=pitch, fov=fov, follow=False if not follow else None,
-                                      loadEpoch=epoch, retry_on_disconnect=False)
+                                      freeze=freeze, loadEpoch=epoch, retry_on_disconnect=False)
             except (GameError, TimeoutError):
                 if cinematic_restore and cinematic_restore[:2] == (manager.session_id, epoch):
                     with contextlib.suppress(GameError, TimeoutError):
@@ -2258,7 +2280,7 @@ def build_server(manager, recorder=None, board=None):
                                 await resume_cinematic(epoch, cinematic_restore[2]))["cinematicResumed"]:
                             cinematic_restore = None
                 raise
-            return dumps(result)
+            return result
 
     @mcp.tool()
     async def camera_restore() -> str:
@@ -2466,6 +2488,25 @@ def build_server(manager, recorder=None, board=None):
             svg = local.with_suffix(".svg")
             svg.write_text(trajectory.plot_svg(samples, title=match["name"]), encoding="utf-8")
             result["plot"] = str(svg)
+        return dumps(result)
+
+    @mcp.tool()
+    async def pose_actor(ref: str, event: str, freeze: bool = False, settle_s: float = 0.5) -> str:
+        """Play a named idle animation graph event on a loaded actor. Use player or a hex ref ID.
+        Choose a looping idle for a sustained pose, and send IdleForceDefaultState to release it.
+        freeze=true waits settle_s seconds, then opens a frozen orbit for inspection. This pauses the
+        whole world. Use camera_restore to resume, then send the release event. The player needs third person."""
+        if not 0 <= settle_s <= 10:
+            raise GameError("settle_s must be between 0 and 10 seconds")
+        ref_id = "14" if ref.casefold() == "player" else ref
+        session = manager.session_id
+        epoch = (await native("Events.snapshot")).get("loadEpoch")
+        result = await native("Actor.pose", refID=ref_id, event=event, loadEpoch=epoch, retry_on_disconnect=False)
+        if not result["ok"]:
+            result["hint"] = "The actor's graph rejected the event. Check its name and installed behaviors."
+        elif freeze:
+            await asyncio.sleep(settle_s)
+            result["camera"] = await orbit_camera(ref_id, freeze=True, yaw=180, expected=(session, epoch))
         return dumps(result)
 
     @mcp.tool()

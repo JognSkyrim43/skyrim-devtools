@@ -121,6 +121,18 @@ namespace
         }
     }
 
+    std::string SceneId(const Json& params)
+    {
+        if (!GetModuleHandleW(L"OStim.dll")) {
+            throw RpcError(code::notReady, "OStim Standalone is not loaded");
+        }
+        const auto scene = Require<std::string>(params, "sceneId");
+        if (scene.empty() || scene.size() > 128 || scene.find('\0') != std::string::npos) {
+            throw RpcError(code::invalidParams, "Give one exact OStim scene ID");
+        }
+        return scene;
+    }
+
     bool IsMcm(const Object& object)
     {
         for (auto type = object.GetTypeInfo(); type && type->IsLinkedValid(); type = type->GetParent()) {
@@ -172,6 +184,49 @@ namespace
 
 DEVTOOLS_MODULE(QuestCall)
 {
+    RegisterDeferred("OStim.sceneActorCount", [](const Json& params, ReplyPtr reply) {
+        AllowOnly(params, { "sceneId", "loadEpoch" });
+        RequirePlayable(params);
+        RE::FunctionArguments<RE::BSFixedString> args{ RE::BSFixedString(SceneId(params)) };
+        DispatchStatic(reply, "OMetadata", "GetActorCount", &args, Json::object());
+    }, { .thread = Thread::Main, .timeout = std::chrono::seconds(8) });
+
+    RegisterDeferred("OStim.startScene", [](const Json& params, ReplyPtr reply) {
+        AllowOnly(params, { "actors", "sceneId", "loadEpoch" });
+        RequirePlayable(params);
+        const auto scene = SceneId(params);
+        const auto ids = Require<std::vector<Json>>(params, "actors");
+        if (ids.empty() || ids.size() > 10) {
+            throw RpcError(code::invalidParams, "Give 1 to 10 distinct actor reference IDs");
+        }
+        std::vector<RE::Actor*> actors;
+        for (const auto& id : ids) {
+            const auto form = RE::TESForm::LookupByID(ParseFormId(id, "actors"));
+            const auto actor = form ? form->As<RE::Actor>() : nullptr;
+            if (!actor || !actor->Is3DLoaded() || actor->IsDeleted() || actor->IsDisabled() || actor->IsDead() ||
+                    std::ranges::find(actors, actor) != actors.end()) {
+                throw RpcError(code::invalidParams, "Scene actors must be distinct, loaded, living references");
+            }
+            actors.push_back(actor);
+        }
+        RE::FunctionArguments<std::vector<RE::Actor*>, RE::BSFixedString, RE::TESObjectREFR*> args{
+            std::move(actors), RE::BSFixedString(scene), nullptr };
+        DispatchStatic(reply, "OThread", "QuickStart", &args, Json::object());
+    }, { .thread = Thread::Main, .timeout = std::chrono::seconds(15) });
+
+    RegisterDeferred("OStim.thread", [](const Json& params, ReplyPtr reply) {
+        AllowOnly(params, { "threadId", "action", "loadEpoch" });
+        RequirePlayable(params);
+        if (!GetModuleHandleW(L"OStim.dll")) throw RpcError(code::notReady, "OStim Standalone is not loaded");
+        const auto id = Require<std::int64_t>(params, "threadId");
+        const auto action = Require<std::string>(params, "action");
+        if (id < 0 || id > (std::numeric_limits<int>::max)() || (action != "scene" && action != "stop")) {
+            throw RpcError(code::invalidParams, "Give a nonnegative thread ID and action scene or stop");
+        }
+        RE::FunctionArguments<int> args{ static_cast<int>(id) };
+        DispatchStatic(reply, "OThread", action == "scene" ? "GetScene" : "Stop", &args, Json::object());
+    }, { .thread = Thread::Main, .timeout = std::chrono::seconds(8) });
+
     RegisterDeferred("MCM.get", [](const Json& params, ReplyPtr reply) {
         AllowOnly(params, { "mod", "setting", "loadEpoch" });
         RequirePlayable(params);

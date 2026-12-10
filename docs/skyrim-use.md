@@ -38,6 +38,9 @@ server speaks plain stdio. When the client exits the server stops the game, so a
 * With a local MO2 override hook configured, `game_start` checks the marker left by `playtest-mode.ps1 on` and
   restores it before starting, including when `playtest_mode=false`. If recovery blocks launch, the error gives the
   configured `off` command. Close Skyrim and MO2 before running it, then retry `game_start` after it reports OFF.
+  Make intended profile edits before the hook takes its snapshot. If teardown restores changes to
+  `plugins.txt` or `loadorder.txt`, `game_stop` includes the file and changed entries under `playtestMode`.
+* Use `game_status.hostLocalTime` for playtest notes. It reports the host's wall-clock time and UTC offset.
 * The engine sometimes dies about a second after launch (null call on its audio thread, before any plugin code runs; about 1 start in 15). `game_start` repeats such a start up to twice and lists the crashes under `startRetries`.
 
 ## Automatic playtesting with agents
@@ -125,15 +128,23 @@ So: one process for the whole batch, one call per step, structured state over sc
   the matching location prompt if it appears, and takes the given zero-based choices. It handles
   tutorials, waits through blocked transitions and retries an unacknowledged first Next once.
   See `waits`, `popups` and `trail` in the result. Add `story` for a direct console start, or
-  `until_beat` to stop at a beat. Explicit `steps` work for scripted controls. Pass the full script ID
+  `until_beat` to stop at a beat. `pause_on_fx=true` stops at the next reached `fx_` beat for a screenshot.
+  Explicit `steps` work for scripted controls. Empty `steps=[]` with no drive target reports whether
+  there is a choice on screen. Pass the full script ID
   as `version`, or use `story="example", variant="f"` to start `example-f`.
 - `vn_advance(until="end")` reports `beatSamples`, including short automatic beats when the log is
   available. It still stops for choices. `read=false` omits line text and keeps beat samples.
 - `camera_orbit(ref_id=..., follow=false)` keeps framing fixed for equip and unequip comparisons.
-  `camera_restore()` can be called repeatedly and reports the actual camera mode and FOV.
+  Yaw 0 is behind the actor. Use 180 for a front view. `camera_restore()` can be called repeatedly.
+- `pose_actor(ref="player", event=..., freeze=true)` sends an installed idle event and freezes the
+  world in orbit for inspection after `settle_s`. Use third person for actor events on the player.
+  Call `camera_restore` to resume and send `IdleForceDefaultState` to release a looping character idle.
+- `ostim_start_scene(actors=[...], sceneId=...)` accepts placed reference IDs or `"player"` in scene order.
+  It returns the thread ID and checks the active scene against the requested one. End it with `ostim_stop_scene`.
 - `place(form_id=..., forward=96, right=24)` places a prop in front and to the right of the player.
   Use `anchor_ref_id` for another actor. The downward probe picks the first upward-facing surface.
-  Use `probe_up` and `probe_down` to select the height range for a table or floor.
+  Use `probe_up` and `probe_down` to select the height range for a table or floor, or `snap=false`
+  to position an activator at the requested offset directly.
 - `actor_test_outfit(ref_id=..., hold_s=120)` keeps worn clothing and armor off an NPC during a
   disposable test. Use `keep=[...]` for prop base form IDs. `action="restore"` ends the hold
   early and verifies re-equipping. Avoid saving during the hold.

@@ -96,6 +96,23 @@ namespace
         hold = RE::Console::GetSelectedRef();
         return hold.get();
     }
+
+    bool FirstPersonSae(std::string_view command, RE::TESObjectREFR* target)
+    {
+        const auto camera = RE::PlayerCamera::GetSingleton();
+        if (!camera || !camera->IsInFirstPerson()) return false;
+        const auto start = command.find_first_not_of(" \t");
+        if (start == std::string_view::npos) return false;
+        auto verb = std::string(command.substr(start, command.find_first_of(" \t", start) - start));
+        if (const auto dot = verb.rfind('.'); dot != std::string::npos) {
+            const auto prefix = verb.substr(0, dot);
+            verb.erase(0, dot + 1);
+            if (_stricmp(prefix.c_str(), "player") != 0 && prefix != "00000014" && prefix != "14") return false;
+        } else if (target && !target->IsPlayerRef()) {
+            return false;
+        }
+        return _stricmp(verb.c_str(), "sae") == 0 || _stricmp(verb.c_str(), "SendAnimationEvent") == 0;
+    }
 }
 
 namespace devtools::console
@@ -149,6 +166,10 @@ DEVTOOLS_MODULE(Console)
         RE::NiPointer<RE::TESObjectREFR> hold;
         const auto target = Target(params, hold);
         const auto command = Require<std::string>(params, "command");
+        if (FirstPersonSae(command, target)) {
+            return Json{ { "command", command }, { "lines", Json::array() },
+                { "warning", "Switch to third person before sending an animation event to the player. The command was skipped." } };
+        }
         return Json{ { "command", command }, { "lines", console::Run(command, target) } };
     }, { .thread = Thread::Main, .timeout = 15s });
     Register("Console.executeWithoutSelection", [](const Json& params) {

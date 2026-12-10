@@ -153,8 +153,11 @@ DEVTOOLS_MODULE(World)
         const auto ref = data->CreateReferenceAtLocation(base, position, { 0, 0, yaw }, cell, space,
             nullptr, nullptr, {}, false, true).get();
         if (!ref) throw RpcError(code::internal, "The engine did not create a placed reference");
-        return Json{ { "refID", Hex(ref->GetFormID()) }, { "formID", Hex(base->GetFormID()) },
-            { "anchorID", Hex(anchor->GetFormID()) }, { "pos", Vec3(ref->GetPosition()) }, { "surface", surface },
+        if (ref->GetPosition().GetDistance(position) > 0.1F) ref->SetPosition(position);
+        const auto actual = ref->GetPosition();
+        return Json{ { "ok", actual.GetDistance(position) <= 0.1F }, { "requestedPos", Vec3(position) },
+            { "refID", Hex(ref->GetFormID()) }, { "formID", Hex(base->GetFormID()) },
+            { "anchorID", Hex(anchor->GetFormID()) }, { "pos", Vec3(actual) }, { "surface", surface },
             { "headingDeg", Round(ref->GetAngleZ() * 180.0F / pi) } };
     }, { .thread = Thread::Main });
 }
